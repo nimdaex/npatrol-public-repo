@@ -1,0 +1,3172 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2310
+set -euo pipefail
+
+NPATROL_HOME="/opt/npatrol"
+ENV_FILE="$NPATROL_HOME/.env"
+RELEASES_DIR="$NPATROL_HOME/releases"
+CURRENT_LINK="$NPATROL_HOME/current"
+LOCK_FILE="$NPATROL_HOME/.lock"
+JOURNAL_FILE="$NPATROL_HOME/.version-transaction"
+PREVIOUS_VERSION_FILE="$NPATROL_HOME/.previous_version"
+ORG_ADMIN_MARKER="$NPATROL_HOME/.org-admin-done"
+SYSTEMD_DIR="/etc/systemd/system"
+CLI_LINK="/usr/local/bin/npatrol"
+CLI_TARGET="/opt/npatrol/current/npatrol"
+
+DEFAULT_RELEASE_BASE_URL="https://github.com/nimdaex/npatrol-public-repo/releases/download"
+DEFAULT_BACKUP_DIR="/var/backups/npatrol"
+MIN_FREE_MB=1024
+BACKUP_LOCK_TIMEOUT=240
+NORMAL_LOCK_TIMEOUT=900
+BACKUP_TIMEOUT=240
+
+WORKDIR=""
+COMPOSE_ARGS=()
+TRAP_CURRENT=""
+TRAP_TARGET=""
+TRAP_CREATED=0
+TRAP_HANDLING=0
+BACKUP_DEADLINE=0
+DOCTOR_WARNED=0
+RESTORE_RELEASE_DIR=""
+RESTORE_VERSION=""
+RESTORE_OLD_DB=""
+RESTORE_NAMES_CHANGED=0
+RESTORE_HANDLING=0
+RESCUED_BACKUP_PATH=""
+RESCUED_BACKUP_ORIGINAL_TIME=""
+ERASED_USER_IDS=()
+DB_ERASED_USER_IDS=()
+RESTORE_REVIEW_ROUNDS=()
+
+info() {
+  printf '%s\n' "$*"
+}
+
+warn() {
+  printf 'คำเตือน: %s\n' "$*" >&2
+}
+
+warn_backup_same_disk() {
+  local backup_dir="$1"
+  warn "ข้อมูลสำรองอยู่ในดิสก์เดียวกับระบบ ถ้าดิสก์พังข้อมูลจะหายทั้งหมด ให้คัดลอก $backup_dir ออกนอกเครื่องเป็นประจำ"
+}
+
+die() {
+  printf 'ผิดพลาด: %s\n' "$*" >&2
+  exit 1
+}
+
+sync_file() {
+  local path="$1"
+  if ! sync -- "$path" 2>/dev/null; then
+    sync
+  fi
+}
+
+cleanup_workdir() {
+  if [[ -n "${WORKDIR:-}" && -d "$WORKDIR" ]]; then
+    rm -rf -- "$WORKDIR"
+  fi
+}
+
+make_workdir() {
+  WORKDIR="$(mktemp -d)"
+  chmod 700 "$WORKDIR"
+}
+
+require_root() {
+  local uid
+  uid="${EUID:-$(id -u)}"
+  if [[ "$uid" -ne 0 ]]; then
+    die "คำสั่งนี้ต้องรันด้วยสิทธิ์ root ให้รันด้วย sudo npatrol <คำสั่ง>"
+  fi
+}
+
+require_installed() {
+  if [[ ! -f "$ENV_FILE" || ! -L "$CURRENT_LINK" ]]; then
+    die "ยังไม่พบการติดตั้ง npatrol ที่ $NPATROL_HOME ให้รัน npatrol install ก่อน"
+  fi
+}
+
+file_get_value() {
+  local file="$1" key="$2" line value=""
+  [[ -f "$file" ]] || return 0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    if [[ "$line" == "$key="* ]]; then
+      value="${line#"$key="}"
+      printf '%s' "$value"
+      return 0
+    fi
+  done < "$file"
+  return 0
+}
+
+env_get() {
+  file_get_value "$ENV_FILE" "$1"
+}
+
+env_require() {
+  local key="$1" value
+  value="$(env_get "$key")"
+  if [[ -z "$value" ]]; then
+    die "ไม่พบค่า $key ใน $ENV_FILE ให้ตรวจไฟล์ .env หรือติดตั้งใหม่"
+  fi
+  printf '%s' "$value"
+}
+
+env_set_value() {
+  local file="$1" key="$2" value="$3"
+  local tmp line found=0
+  tmp="${file}.tmp.$$"
+  umask 077
+  : > "$tmp"
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" == "$key="* ]]; then
+      if [[ "$found" -eq 0 ]]; then
+        printf '%s=%s\n' "$key" "$value" >> "$tmp"
+        found=1
+      fi
+    else
+      printf '%s\n' "$line" >> "$tmp"
+    fi
+  done < "$file"
+  if [[ "$found" -eq 0 ]]; then
+    printf '%s=%s\n' "$key" "$value" >> "$tmp"
+  fi
+  chmod 600 "$tmp"
+  sync_file "$tmp"
+  mv -f -- "$tmp" "$file"
+}
+
+is_valid_version() {
+  local version="${1:-}"
+  [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]]
+}
+
+is_valid_hostname() {
+  local host="${1:-}"
+  if [[ -z "$host" || "${#host}" -gt 253 ]]; then
+    return 1
+  fi
+  if [[ ! "$host" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]]; then
+    return 1
+  fi
+  if [[ "$host" == *..* || "$host" == *.-* || "$host" == *-.* ]]; then
+    return 1
+  fi
+  return 0
+}
+
+is_safe_url() {
+  local url="${1:-}"
+  if [[ -z "$url" || ! "$url" =~ ^https?:// ]]; then
+    return 1
+  fi
+  if [[ "$url" == *$'\n'* || "$url" == *$'\r'* ]]; then
+    return 1
+  fi
+  if [[ "$url" == *'"'* || "$url" == *"\\"* || "$url" == *[[:space:]]* ]]; then
+    return 1
+  fi
+  return 0
+}
+
+is_safe_abs_path() {
+  local path="${1:-}"
+  if [[ -z "$path" || "$path" != /* ]]; then
+    return 1
+  fi
+  if [[ "$path" == *$'\n'* || "$path" == *$'\r'* || "$path" == *[[:space:]]* ]]; then
+    return 1
+  fi
+  if [[ "$path" == *"/../"* || "$path" == *"/.." || "$path" == *"/./"* || "$path" == *"/." || "$path" == *"//"* ]]; then
+    return 1
+  fi
+  return 0
+}
+
+is_safe_plain_value() {
+  local value="${1:-}"
+  if [[ -z "$value" ]]; then
+    return 1
+  fi
+  if [[ "$value" == *$'\n'* || "$value" == *$'\r'* || "$value" == *[[:space:]]* ]]; then
+    return 1
+  fi
+  return 0
+}
+
+is_safe_db_name() {
+  local name="${1:-}"
+  [[ "$name" =~ ^npatrol(_restore|_old_[0-9]{14})?$ ]]
+}
+
+tar_paths_safe() {
+  local tarfile="$1" entry line
+  local names types
+  if ! names="$(tar -tzf "$tarfile")"; then
+    return 1
+  fi
+  while IFS= read -r entry; do
+    entry="${entry%$'\r'}"
+    [[ -n "$entry" ]] || return 1
+    [[ "$entry" != /* ]] || return 1
+    [[ "$entry" != *"\\"* ]] || return 1
+    case "/$entry/" in
+      *"/../"*) return 1 ;;
+    esac
+  done <<< "$names"
+  if ! types="$(tar -tvzf "$tarfile")"; then
+    return 1
+  fi
+  while IFS= read -r line; do
+    line="${line%$'\r'}"
+    [[ -n "$line" ]] || return 1
+    case "${line:0:1}" in
+      -|d) ;;
+      *) return 1 ;;
+    esac
+  done <<< "$types"
+  return 0
+}
+
+verify_release_dir() {
+  local dir="$1" actual expected rel
+  if [[ ! -d "$dir" || ! -f "$dir/MANIFEST" || ! -f "$dir/docker-compose.yml" || ! -f "$dir/npatrol" ]]; then
+    printf 'ชุดติดตั้งไม่ครบ: ต้องมี MANIFEST, docker-compose.yml และ npatrol\n' >&2
+    return 1
+  fi
+  if [[ -n "$(find "$dir" -type l -print -quit)" ]]; then
+    printf 'ชุดติดตั้งมี symlink ซึ่งไม่อนุญาต\n' >&2
+    return 1
+  fi
+  actual="$(cd "$dir" || exit 1; find . -type f | sed 's|^\./||' | tr -d '\r' | LC_ALL=C sort)"
+  expected="$(sed '/^$/d' "$dir/MANIFEST" | tr -d '\r' | LC_ALL=C sort)"
+  if [[ "$actual" != "$expected" ]]; then
+    printf 'ไฟล์ในชุดติดตั้งไม่ตรงกับ MANIFEST (ขาดหรือเกิน)\n' >&2
+    return 1
+  fi
+  while IFS= read -r rel || [[ -n "$rel" ]]; do
+    rel="${rel%$'\r'}"
+    [[ -n "$rel" ]] || continue
+    if [[ "$rel" == /* || "$rel" == *".."* || "$rel" == *"\\"* ]]; then
+      printf 'MANIFEST มีชื่อไฟล์ที่ไม่ปลอดภัย: %s\n' "$rel" >&2
+      return 1
+    fi
+    if [[ ! -f "$dir/$rel" ]]; then
+      printf 'MANIFEST ระบุไฟล์ที่ไม่มีอยู่: %s\n' "$rel" >&2
+      return 1
+    fi
+  done < "$dir/MANIFEST"
+  local npatrol_mode
+  npatrol_mode="$(stat -c %a "$dir/npatrol" 2>/dev/null || printf '')"
+  if [[ "$npatrol_mode" != "755" ]]; then
+    printf 'ไฟล์ npatrol ในชุดติดตั้งต้องมีสิทธิ์ 755 (พบ %s)\n' "${npatrol_mode:-ไม่ทราบ}" >&2
+    return 1
+  fi
+  if grep -q $'\r' "$dir/npatrol"; then
+    printf 'ไฟล์ npatrol ต้องเป็น LF เท่านั้น\n' >&2
+    return 1
+  fi
+  return 0
+}
+
+extract_release_tarball() {
+  local tarfile="$1" dest="$2"
+  mkdir -p "$dest"
+  chmod 700 "$dest"
+  if ! tar_paths_safe "$tarfile"; then
+    printf 'ไฟล์ tar.gz มี path หรือชนิดไฟล์ที่ไม่ปลอดภัย\n' >&2
+    return 1
+  fi
+  if ! tar -xzf "$tarfile" -C "$dest" --no-same-owner; then
+    printf 'แตกไฟล์ tar.gz ไม่สำเร็จ (ไฟล์อาจไม่ครบ)\n' >&2
+    return 1
+  fi
+  if [[ -f "$dest/npatrol" ]]; then
+    chmod 755 "$dest/npatrol"
+  fi
+  if ! verify_release_dir "$dest"; then
+    return 1
+  fi
+  return 0
+}
+
+verify_sha256_file() {
+  local tarfile="$1" shafile="$2" expected actual
+  if [[ ! -s "$tarfile" || ! -s "$shafile" ]]; then
+    printf 'ไฟล์ที่ดาวน์โหลดไม่ครบ (ไม่มีไฟล์ tar.gz หรือ sha256)\n' >&2
+    return 1
+  fi
+  expected="$(awk 'NR==1 {print $1}' "$shafile" | tr -d '\r')"
+  if [[ ! "$expected" =~ ^[0-9a-fA-F]{64}$ ]]; then
+    printf 'ไฟล์ SHA-256 รูปแบบไม่ถูกต้อง\n' >&2
+    return 1
+  fi
+  actual="$(sha256sum "$tarfile" | awk '{print $1}')"
+  expected="${expected,,}"
+  actual="${actual,,}"
+  if [[ "$expected" != "$actual" ]]; then
+    printf 'SHA-256 ของไฟล์ไม่ตรงกับที่ประกาศไว้ หยุดก่อนแตะระบบเดิม\n' >&2
+    return 1
+  fi
+  return 0
+}
+
+download_release() {
+  local version="$1" dest="$2"
+  is_valid_version "$version" || die "รูปแบบเวอร์ชันไม่ถูกต้อง (ต้องเช่น v0.1.0): $version"
+  local base="${NPATROL_TEST_RELEASE_BASE_URL:-$DEFAULT_RELEASE_BASE_URL}"
+  base="${base%/}"
+  local tar_name sha_name
+  tar_name="npatrol-${version}.tar.gz"
+  sha_name="npatrol-${version}.tar.gz.sha256"
+  local tar_path sha_path
+  tar_path="$dest/$tar_name"
+  sha_path="$dest/$sha_name"
+  mkdir -p "$dest"
+  chmod 700 "$dest"
+  if ! curl -fsSL --retry 3 --connect-timeout 15 --max-time 300 \
+    -o "$tar_path" "${base}/${version}/${tar_name}"; then
+    die "ดาวน์โหลด ${tar_name} จาก release ไม่สำเร็จ ตรวจอินเทอร์เน็ตแล้วลองใหม่"
+  fi
+  if ! curl -fsSL --retry 3 --connect-timeout 15 --max-time 60 \
+    -o "$sha_path" "${base}/${version}/${sha_name}"; then
+    die "ดาวน์โหลด ${sha_name} จาก release ไม่สำเร็จ ไฟล์อาจไม่ครบ"
+  fi
+  if ! verify_sha256_file "$tar_path" "$sha_path"; then
+    die "ตรวจ SHA-256 ไม่ผ่าน หยุดก่อนแตะระบบเดิม"
+  fi
+  printf '%s' "$tar_path"
+}
+
+safe_remove_release_path() {
+  local path="$1" parent base
+  [[ -n "$path" && -n "$RELEASES_DIR" ]] || return 1
+  [[ "$RELEASES_DIR" == "$NPATROL_HOME/releases" ]] || return 1
+  [[ -d "$RELEASES_DIR" ]] || return 1
+  parent="$(dirname "$path")"
+  base="$(basename "$path")"
+  [[ "$parent" == "$RELEASES_DIR" ]] || return 1
+  [[ "$base" != "." && "$base" != ".." && -n "$base" ]] || return 1
+  case "$path" in
+    "$RELEASES_DIR"/*) ;;
+    *) return 1 ;;
+  esac
+  rm -rf -- "$path"
+}
+
+remove_release_version_dir() {
+  local version="$1"
+  is_valid_version "$version" || return 1
+  local target="$RELEASES_DIR/$version"
+  safe_remove_release_path "$target"
+}
+
+prune_releases() {
+  local current="$1" previous="${2:-}"
+  local entry base
+  [[ -n "$RELEASES_DIR" && -d "$RELEASES_DIR" ]] || return 0
+  for entry in "$RELEASES_DIR"/*; do
+    [[ -e "$entry" ]] || continue
+    [[ -d "$entry" && ! -L "$entry" ]] || continue
+    base="${entry##*/}"
+    is_valid_version "$base" || continue
+    if [[ "$base" == "$current" || ( -n "$previous" && "$base" == "$previous" ) ]]; then
+      continue
+    fi
+    safe_remove_release_path "$entry"
+  done
+}
+
+write_journal() {
+  local previous="$1" target="$2"
+  local tmp="$JOURNAL_FILE.tmp.$$"
+  umask 077
+  {
+    printf 'PREVIOUS=%s\n' "$previous"
+    printf 'TARGET=%s\n' "$target"
+  } > "$tmp"
+  chmod 600 "$tmp"
+  sync_file "$tmp"
+  mv -f -- "$tmp" "$JOURNAL_FILE"
+}
+
+clear_journal() {
+  if [[ -f "$JOURNAL_FILE" ]]; then
+    rm -f -- "$JOURNAL_FILE"
+  fi
+}
+
+write_previous_version() {
+  local version="$1"
+  local tmp="$PREVIOUS_VERSION_FILE.tmp.$$"
+  umask 077
+  printf '%s\n' "$version" > "$tmp"
+  chmod 600 "$tmp"
+  sync_file "$tmp"
+  mv -f -- "$tmp" "$PREVIOUS_VERSION_FILE"
+}
+
+current_version() {
+  local target base
+  [[ -L "$CURRENT_LINK" ]] || return 1
+  target="$(readlink "$CURRENT_LINK")"
+  [[ -n "$target" ]] || return 1
+  base="${target##*/}"
+  is_valid_version "$base" || return 1
+  printf '%s' "$base"
+}
+
+current_release_dir() {
+  local version
+  version="$(current_version)" || return 1
+  printf '%s' "$RELEASES_DIR/$version"
+}
+
+find_previous_version() {
+  local current="$1" candidate=""
+  if [[ -f "$PREVIOUS_VERSION_FILE" ]]; then
+    IFS= read -r candidate < "$PREVIOUS_VERSION_FILE" || candidate=""
+    candidate="${candidate%$'\r'}"
+  fi
+  if is_valid_version "$candidate" && [[ "$candidate" != "$current" && -d "$RELEASES_DIR/$candidate" ]]; then
+    printf '%s' "$candidate"
+    return 0
+  fi
+  candidate=""
+  local entry base
+  for entry in "$RELEASES_DIR"/*; do
+    [[ -d "$entry" && ! -L "$entry" ]] || continue
+    base="${entry##*/}"
+    is_valid_version "$base" || continue
+    [[ "$base" == "$current" ]] && continue
+    if [[ -z "$candidate" ]]; then
+      candidate="$base"
+    else
+      local sorted newest
+      sorted="$(printf '%s\n%s\n' "$candidate" "$base" | LC_ALL=C sort -V)"
+      newest="$(printf '%s' "$sorted" | tail -n 1)"
+      candidate="$newest"
+    fi
+  done
+  [[ -n "$candidate" ]] || return 1
+  printf '%s' "$candidate"
+}
+
+set_current_link() {
+  local version="$1" tmp
+  is_valid_version "$version" || return 1
+  [[ -d "$RELEASES_DIR/$version" ]] || return 1
+  tmp="$NPATROL_HOME/current.tmp.$$"
+  ln -sfn "releases/$version" "$tmp"
+  mv -Tf -- "$tmp" "$CURRENT_LINK"
+}
+
+set_env_version() {
+  local version="$1"
+  is_valid_version "$version" || return 1
+  env_set_value "$ENV_FILE" NPATROL_VERSION "$version"
+}
+
+install_release_dir() {
+  local src="$1" version="$2"
+  is_valid_version "$version" || die "รูปแบบเวอร์ชันไม่ถูกต้อง: $version"
+  local target="$RELEASES_DIR/$version"
+  local staging="$RELEASES_DIR/.staging-${version}-$$"
+  mkdir -p "$RELEASES_DIR"
+  if [[ -d "$target" ]]; then
+    if verify_release_dir "$target" 2>/dev/null; then
+      return 0
+    fi
+    if ! remove_release_version_dir "$version"; then
+      die "ลบ release เดิมที่เสียหายไม่สำเร็จ: $version"
+    fi
+  fi
+  if [[ -e "$staging" ]]; then
+    safe_remove_release_path "$staging" || die "ลบโฟลเดอร์ชั่วคราวใน releases ไม่สำเร็จ"
+  fi
+  mkdir -p "$staging"
+  chmod 700 "$staging"
+  cp -a "$src/." "$staging/"
+  chmod 755 "$staging/npatrol"
+  if ! verify_release_dir "$staging"; then
+    safe_remove_release_path "$staging"
+    die "ตรวจชุด release ไม่ผ่าน: $version"
+  fi
+  sync
+  mv -- "$staging" "$target"
+}
+
+compose_build_args() {
+  local release_dir="$1"
+  COMPOSE_ARGS=(--project-directory "$release_dir" --env-file "$ENV_FILE" -f "$release_dir/docker-compose.yml")
+  if [[ -n "${NPATROL_TEST_COMPOSE_FILE:-}" ]]; then
+    if [[ ! -f "$NPATROL_TEST_COMPOSE_FILE" ]]; then
+      die "ไม่พบไฟล์ override สำหรับทดสอบ: $NPATROL_TEST_COMPOSE_FILE"
+    fi
+    COMPOSE_ARGS+=(-f "$NPATROL_TEST_COMPOSE_FILE")
+  fi
+}
+
+run_compose_stdin() {
+  local release_dir="$1"
+  shift
+  compose_build_args "$release_dir"
+  docker compose "${COMPOSE_ARGS[@]}" "$@"
+}
+
+run_compose() {
+  local release_dir="$1"
+  shift
+  compose_build_args "$release_dir"
+  docker compose "${COMPOSE_ARGS[@]}" "$@" < /dev/null
+}
+
+acquire_lock() {
+  local timeout="${1:-$NORMAL_LOCK_TIMEOUT}"
+  if [[ ! -d "$NPATROL_HOME" ]]; then
+    die "ยังไม่พบ $NPATROL_HOME ให้ติดตั้งก่อน"
+  fi
+  exec 9>"$LOCK_FILE"
+  chmod 600 "$LOCK_FILE"
+  if ! flock -w "$timeout" 9; then
+    die "มีคำสั่ง npatrol อื่นทำงานอยู่หรือค้างเกินเวลา ให้ตรวจด้วย npatrol status แล้วลองใหม่"
+  fi
+}
+
+internal_health_version_ok() {
+  local release_dir="$1" expected="$2"
+  run_compose "$release_dir" exec -T api node -e \
+    'fetch("http://127.0.0.1:8787/api/v1/health").then(async (r) => { if (!r.ok) process.exit(1); const j = await r.json(); process.exit(j.status === "ok" && j.version === process.argv[1] ? 0 : 1); }).catch(() => process.exit(1));' \
+    "$expected" >/dev/null 2>&1
+}
+
+wait_health_version() {
+  local release_dir="$1" expected="$2" timeout="$3"
+  local deadline last_print remaining
+  deadline=$((SECONDS + timeout))
+  last_print=$((SECONDS - 5))
+  info "กำลังรอ api รายงาน health และเวอร์ชัน $expected (ไม่เกิน ${timeout} วินาที)"
+  while :; do
+    if internal_health_version_ok "$release_dir" "$expected"; then
+      return 0
+    fi
+    remaining=$((deadline - SECONDS))
+    if (( remaining <= 0 )); then
+      info "รอ api เวอร์ชัน $expected ครบเวลา ${timeout} วินาทีแล้วแต่ยังไม่พร้อม"
+      return 1
+    fi
+    if (( SECONDS - last_print >= 5 )); then
+      info "กำลังรอ api รายงาน health และเวอร์ชัน $expected (เหลือเวลาประมาณ ${remaining} วินาที)"
+      last_print=$SECONDS
+    fi
+    if (( remaining < 2 )); then
+      sleep "$remaining"
+    else
+      sleep 2
+    fi
+  done
+}
+
+curl_health_code() {
+  local base_url="$1" host_header="${2:-}" max_time="${3:-15}" code
+  is_safe_url "$base_url" || return 1
+  local url="${base_url%/}/api/v1/health"
+  is_safe_url "$url" || return 1
+  local cfg
+  if [[ -n "$host_header" ]]; then
+    is_valid_hostname "$host_header" || return 1
+    cfg="$(printf 'silent\noutput = "/dev/null"\nmax-time = %s\nwrite-out = "%%{http_code}"\nheader = "Host: %s"\nurl = "%s"\n' "$max_time" "$host_header" "$url")"
+  else
+    cfg="$(printf 'silent\noutput = "/dev/null"\nmax-time = %s\nwrite-out = "%%{http_code}"\nurl = "%s"\n' "$max_time" "$url")"
+  fi
+  if ! code="$(printf '%s' "$cfg" | curl --config - 2>/dev/null)"; then
+    return 1
+  fi
+  printf '%s' "$code"
+}
+
+get_test_health_base() {
+  if [[ -n "${NPATROL_TEST_HEALTH_URL:-}" ]]; then
+    printf '%s' "$NPATROL_TEST_HEALTH_URL"
+    return 0
+  fi
+  env_get NPATROL_TEST_HEALTH_URL
+}
+
+list_release_services() {
+  local release_dir="$1" services
+  if ! services="$(run_compose "$release_dir" config --services 2>/dev/null)"; then
+    return 1
+  fi
+  if [[ -n "${NPATROL_TEST_COMPOSE_FILE:-}" ]]; then
+    services="$(awk '$0 != "cloudflared"' <<< "$services")"
+  fi
+  printf '%s\n' "$services"
+}
+
+service_container_id() {
+  local release_dir="$1" svc="$2" output=""
+  if ! output="$(run_compose "$release_dir" ps -q "$svc" 2>/dev/null)"; then
+    output=""
+  fi
+  output="${output%$'\r'}"
+  printf '%s' "${output%%$'\n'*}"
+}
+
+service_state_summary() {
+  local release_dir="$1" svc="$2" cid format state health
+  cid="$(service_container_id "$release_dir" "$svc")"
+  if [[ -z "$cid" ]]; then
+    printf 'missing'
+    return 0
+  fi
+  if ! format="$(docker inspect --format '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$cid" 2>/dev/null < /dev/null)"; then
+    printf 'unknown'
+    return 0
+  fi
+  state="${format%% *}"
+  health="${format#* }"
+  if [[ -z "$state" ]]; then
+    printf 'unknown'
+    return 0
+  fi
+  if [[ "$state" != "running" ]]; then
+    printf 'not-running:%s' "$state"
+    return 0
+  fi
+  if [[ "$health" != "none" && "$health" != "healthy" ]]; then
+    printf 'unhealthy:%s' "$health"
+    return 0
+  fi
+  printf 'ready'
+  return 0
+}
+
+first_unready_service() {
+  local release_dir="$1" services svc state
+  if ! services="$(list_release_services "$release_dir")"; then
+    printf 'ไม่ทราบสถานะ compose'
+    return 0
+  fi
+  while IFS= read -r svc; do
+    svc="${svc%$'\r'}"
+    [[ -n "$svc" ]] || continue
+    state="$(service_state_summary "$release_dir" "$svc")"
+    if [[ "$state" != "ready" ]]; then
+      printf '%s (%s)' "$svc" "$state"
+      return 0
+    fi
+  done <<< "$services"
+  return 0
+}
+
+first_unready_local_service() {
+  local release_dir="$1" svc state
+  local -a services=(postgres api web)
+  for svc in "${services[@]}"; do
+    state="$(service_state_summary "$release_dir" "$svc")"
+    if [[ "$state" != "ready" ]]; then
+      printf '%s (%s)' "$svc" "$state"
+      return 0
+    fi
+  done
+  return 0
+}
+
+external_health_ok() {
+  local max_time="${1:-15}" patrol_host test_base base_url host_header code
+  patrol_host="$(env_get PATROL_HOST)"
+  if ! is_valid_hostname "$patrol_host"; then
+    return 1
+  fi
+  test_base="$(get_test_health_base)"
+  if [[ -n "$test_base" ]]; then
+    base_url="$test_base"
+    host_header="$patrol_host"
+  else
+    base_url="https://$patrol_host"
+    host_header=""
+  fi
+  code=""
+  if ! code="$(curl_health_code "$base_url" "$host_header" "$max_time")"; then
+    code="000"
+  fi
+  [[ "$code" == "200" ]]
+}
+
+wait_version_ready() {
+  local mode="$1" release_dir="$2" expected="$3" timeout="$4"
+  local deadline last_print last_note unready note remaining curl_timeout
+  if [[ "$mode" != "external" && "$mode" != "local" ]]; then
+    warn "โหมดการรอ service ไม่ถูกต้อง: $mode (ต้องเป็น external หรือ local)"
+    return 1
+  fi
+  deadline=$((SECONDS + timeout))
+  last_print=$((SECONDS - 5))
+  last_note=""
+  if [[ "$mode" == "local" ]]; then
+    info "กำลังรอ service postgres, api และ web ทำงาน healthy และ api รายงานเวอร์ชัน $expected ในเครื่อง (ไม่เกิน ${timeout} วินาที)"
+  else
+    info "กำลังรอ service ทุกตัวทำงานและ health ของเวอร์ชัน $expected ผ่าน URL ภายนอก (ไม่เกิน ${timeout} วินาที)"
+  fi
+  while :; do
+    if [[ "$mode" == "local" ]]; then
+      unready="$(first_unready_local_service "$release_dir")"
+    else
+      unready="$(first_unready_service "$release_dir")"
+    fi
+    if [[ -z "$unready" ]]; then
+      if internal_health_version_ok "$release_dir" "$expected"; then
+        if [[ "$mode" == "local" ]]; then
+          if external_health_ok 5; then
+            info "service postgres, api, web และ health ภายในเครื่องพร้อมแล้ว (เวอร์ชัน $expected)"
+          else
+            warn "เครื่องพร้อมแล้วแต่เข้าจากภายนอกไม่ได้ ให้ตรวจอินเทอร์เน็ตหรือ Cloudflare (คำสั่งนี้ถือว่าสำเร็จ)"
+          fi
+          return 0
+        fi
+        remaining=$((deadline - SECONDS))
+        if (( remaining > 0 )); then
+          curl_timeout=5
+          if (( remaining < curl_timeout )); then
+            curl_timeout="$remaining"
+          fi
+          if external_health_ok "$curl_timeout"; then
+            info "service ทุกตัวและ health ภายนอกพร้อมแล้ว (เวอร์ชัน $expected)"
+            return 0
+          fi
+        fi
+        note="กำลังรอ health ผ่าน URL ภายนอกของเว็บให้ได้ HTTP 200"
+      else
+        note="กำลังรอ api รายงาน health และเวอร์ชัน $expected"
+      fi
+    else
+      if [[ "$mode" == "local" ]]; then
+        note="กำลังรอ service postgres, api, web ให้ running และ healthy (ยังไม่พร้อม: $unready)"
+      else
+        note="กำลังรอ service ทุกตัวให้ running และ healthy (ยังไม่พร้อม: $unready)"
+      fi
+    fi
+    remaining=$((deadline - SECONDS))
+    if (( remaining <= 0 )); then
+      info "$note (ครบเวลาที่กำหนดแล้ว)"
+      return 1
+    fi
+    if [[ "$note" != "$last_note" ]] || (( SECONDS - last_print >= 5 )); then
+      info "$note (เหลือเวลาประมาณ ${remaining} วินาที)"
+      last_note="$note"
+      last_print=$SECONDS
+    fi
+    if (( remaining < 2 )); then
+      sleep "$remaining"
+    else
+      sleep 2
+    fi
+  done
+}
+
+curl_ping_url() {
+  local url="$1" cfg
+  [[ -n "$url" ]] || return 0
+  is_safe_url "$url" || return 1
+  cfg="$(printf 'silent\nshow-error\noutput = "/dev/null"\nmax-time = 10\nurl = "%s"\n' "$url")"
+  if ! printf '%s' "$cfg" | curl --config - >/dev/null 2>&1; then
+    return 1
+  fi
+  return 0
+}
+
+ping_backup_result() {
+  local ok="$1" base fail_url
+  base="$(env_get BACKUP_PING_URL)"
+  [[ -n "$base" ]] || return 0
+  if [[ "$ok" -eq 1 ]]; then
+    if ! curl_ping_url "$base"; then
+      warn "ส่ง ping แจ้ง backup สำเร็จไม่สำเร็จ (ไม่ทำให้ backup ล้มเหลว)"
+    fi
+  else
+    fail_url="${base%/}/fail"
+    if ! curl_ping_url "$fail_url"; then
+      warn "ส่ง ping แจ้ง backup ล้มเหลวไม่สำเร็จ"
+    fi
+  fi
+  return 0
+}
+
+safe_remove_backup_file() {
+  local dir="$1" base="$2" kind="$3" path parent
+  [[ -n "$dir" && -d "$dir" ]] || return 1
+  [[ "$dir" == /* ]] || return 1
+  [[ -n "$base" && "$base" != "." && "$base" != ".." ]] || return 1
+  [[ "$base" != *"/"* && "$base" != *"\\"* ]] || return 1
+  case "$kind" in
+    recent)
+      [[ "$base" =~ ^npatrol-recent-[0-9]{8}-[0-9]{6}\.dump$ ]] || return 1
+      ;;
+    daily)
+      [[ "$base" =~ ^npatrol-daily-[0-9]{4}-[0-9]{2}-[0-9]{2}\.dump$ ]] || return 1
+      ;;
+    manual)
+      [[ "$base" =~ ^npatrol-manual-[0-9]{8}-[0-9]{6}\.dump$ ]] || return 1
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+  path="$dir/$base"
+  parent="$(dirname "$path")"
+  [[ "$parent" == "$dir" ]] || return 1
+  rm -f -- "$path"
+}
+
+prune_recent() {
+  local dir="$1" now cutoff entry base ts epoch
+  [[ -n "$dir" && -d "$dir" ]] || return 0
+  now="$(date -u +%s)"
+  cutoff=$((now - 48 * 3600))
+  for entry in "$dir"/*; do
+    [[ -e "$entry" ]] || continue
+    [[ -f "$entry" && ! -L "$entry" ]] || continue
+    base="${entry##*/}"
+    if [[ ! "$base" =~ ^npatrol-recent-([0-9]{4})([0-9]{2})([0-9]{2})-([0-9]{2})([0-9]{2})([0-9]{2})\.dump$ ]]; then
+      continue
+    fi
+    ts="${BASH_REMATCH[1]}-${BASH_REMATCH[2]}-${BASH_REMATCH[3]} ${BASH_REMATCH[4]}:${BASH_REMATCH[5]}:${BASH_REMATCH[6]}"
+    if ! epoch="$(date -u -d "$ts" +%s 2>/dev/null)"; then
+      continue
+    fi
+    if (( epoch < cutoff )); then
+      safe_remove_backup_file "$dir" "$base" recent
+    fi
+  done
+}
+
+prune_daily() {
+  local dir="$1" now cutoff entry base ts epoch
+  [[ -n "$dir" && -d "$dir" ]] || return 0
+  now="$(date -u +%s)"
+  cutoff=$((now - 30 * 24 * 3600))
+  for entry in "$dir"/*; do
+    [[ -e "$entry" ]] || continue
+    [[ -f "$entry" && ! -L "$entry" ]] || continue
+    base="${entry##*/}"
+    if [[ ! "$base" =~ ^npatrol-daily-([0-9]{4})-([0-9]{2})-([0-9]{2})\.dump$ ]]; then
+      continue
+    fi
+    ts="${BASH_REMATCH[1]}-${BASH_REMATCH[2]}-${BASH_REMATCH[3]} 00:00:00"
+    if ! epoch="$(date -u -d "$ts" +%s 2>/dev/null)"; then
+      continue
+    fi
+    if (( epoch < cutoff )); then
+      safe_remove_backup_file "$dir" "$base" daily
+    fi
+  done
+}
+
+prune_manual() {
+  local dir="$1" now cutoff entry base ts epoch i remove_count
+  [[ -n "$dir" && -d "$dir" ]] || return 0
+  local -a names=()
+  local -a sorted=()
+  local -a kept=()
+  for entry in "$dir"/*; do
+    [[ -e "$entry" ]] || continue
+    [[ -f "$entry" && ! -L "$entry" ]] || continue
+    base="${entry##*/}"
+    if [[ "$base" =~ ^npatrol-manual-[0-9]{8}-[0-9]{6}\.dump$ ]]; then
+      names+=("$base")
+    fi
+  done
+  if (( ${#names[@]} == 0 )); then
+    return 0
+  fi
+  now="$(date -u +%s)"
+  cutoff=$((now - 30 * 24 * 3600))
+  mapfile -t sorted < <(printf '%s\n' "${names[@]}" | LC_ALL=C sort)
+  for base in "${sorted[@]}"; do
+    if [[ ! "$base" =~ ^npatrol-manual-([0-9]{4})([0-9]{2})([0-9]{2})-([0-9]{2})([0-9]{2})([0-9]{2})\.dump$ ]]; then
+      continue
+    fi
+    ts="${BASH_REMATCH[1]}-${BASH_REMATCH[2]}-${BASH_REMATCH[3]} ${BASH_REMATCH[4]}:${BASH_REMATCH[5]}:${BASH_REMATCH[6]}"
+    if ! epoch="$(date -u -d "$ts" +%s 2>/dev/null)"; then
+      kept+=("$base")
+      continue
+    fi
+    if (( epoch < cutoff )); then
+      safe_remove_backup_file "$dir" "$base" manual
+    else
+      kept+=("$base")
+    fi
+  done
+  if (( ${#kept[@]} > 10 )); then
+    remove_count=$(( ${#kept[@]} - 10 ))
+    for (( i = 0; i < remove_count; i++ )); do
+      safe_remove_backup_file "$dir" "${kept[$i]}" manual
+    done
+  fi
+}
+
+backup_file_restorable() {
+  local release_dir="$1" file="$2"
+  run_compose_stdin "$release_dir" exec -T postgres pg_restore --list < "$file" >/dev/null 2>&1
+}
+
+rescue_latest_valid_recent() {
+  local release_dir="$1" backup_dir="$2" recent_dir manual_dir entry base ts dest tmp
+  local source original_epoch original_time manual_base manual_ts manual_epoch now_epoch copy_epoch copy_ts
+  local -a names=()
+  local -a sorted=()
+  RESCUED_BACKUP_PATH=""
+  RESCUED_BACKUP_ORIGINAL_TIME=""
+  recent_dir="$backup_dir/recent"
+  manual_dir="$backup_dir/manual"
+  [[ -d "$recent_dir" && -d "$manual_dir" ]] || return 0
+  for entry in "$recent_dir"/npatrol-recent-*.dump; do
+    [[ -e "$entry" ]] || continue
+    [[ -f "$entry" && ! -L "$entry" ]] || continue
+    base="${entry##*/}"
+    if [[ "$base" =~ ^npatrol-recent-[0-9]{8}-[0-9]{6}\.dump$ ]]; then
+      names+=("$base")
+    fi
+  done
+  if (( ${#names[@]} == 0 )); then
+    return 0
+  fi
+  mapfile -t sorted < <(printf '%s\n' "${names[@]}" | LC_ALL=C sort -r)
+  for base in "${sorted[@]}"; do
+    if ! backup_file_restorable "$release_dir" "$recent_dir/$base"; then
+      continue
+    fi
+    source="$recent_dir/$base"
+    original_epoch="$(stat -c %Y "$source" 2>/dev/null || printf '')"
+    original_time=""
+    if [[ "$original_epoch" =~ ^[0-9]+$ ]]; then
+      original_time="$(date -u -d "@$original_epoch" '+%Y-%m-%d %H:%M:%S UTC' 2>/dev/null || printf '')"
+    fi
+    if [[ -z "$original_time" ]]; then
+      ts="${base#npatrol-recent-}"
+      ts="${ts%.dump}"
+      if [[ "$ts" =~ ^([0-9]{4})([0-9]{2})([0-9]{2})-([0-9]{2})([0-9]{2})([0-9]{2})$ ]]; then
+        original_time="$(date -u -d "${BASH_REMATCH[1]}-${BASH_REMATCH[2]}-${BASH_REMATCH[3]} ${BASH_REMATCH[4]}:${BASH_REMATCH[5]}:${BASH_REMATCH[6]} UTC" '+%Y-%m-%d %H:%M:%S UTC' 2>/dev/null || printf '')"
+      fi
+    fi
+    for entry in "$manual_dir"/npatrol-manual-*.dump; do
+      [[ -e "$entry" ]] || continue
+      [[ -f "$entry" && ! -L "$entry" ]] || continue
+      manual_base="${entry##*/}"
+      if [[ ! "$manual_base" =~ ^npatrol-manual-([0-9]{4})([0-9]{2})([0-9]{2})-([0-9]{2})([0-9]{2})([0-9]{2})\.dump$ ]]; then
+        continue
+      fi
+      if cmp -s -- "$source" "$entry"; then
+        manual_ts="${BASH_REMATCH[1]}-${BASH_REMATCH[2]}-${BASH_REMATCH[3]} ${BASH_REMATCH[4]}:${BASH_REMATCH[5]}:${BASH_REMATCH[6]}"
+        if manual_epoch="$(date -u -d "$manual_ts" +%s 2>/dev/null)"; then
+          now_epoch="$(date -u +%s)"
+          if (( now_epoch - manual_epoch <= 24 * 3600 )); then
+            RESCUED_BACKUP_PATH="$entry"
+            RESCUED_BACKUP_ORIGINAL_TIME="$original_time"
+            return 0
+          fi
+        fi
+      fi
+    done
+    copy_epoch="$(date -u +%s)"
+    while :; do
+      copy_ts="$(date -u -d "@$copy_epoch" +%Y%m%d-%H%M%S)"
+      dest="npatrol-manual-${copy_ts}.dump"
+      if [[ ! -e "$manual_dir/$dest" && ! -L "$manual_dir/$dest" ]]; then
+        break
+      fi
+      copy_epoch=$((copy_epoch + 1))
+    done
+    tmp="$manual_dir/.tmp-${dest}.$$"
+    umask 077
+    if ! : > "$tmp"; then
+      rm -f -- "$tmp"
+      return 1
+    fi
+    if ! cat -- "$source" > "$tmp"; then
+      rm -f -- "$tmp"
+      return 1
+    fi
+    if ! chmod 600 "$tmp"; then
+      rm -f -- "$tmp"
+      return 1
+    fi
+    if ! touch -r "$source" "$tmp"; then
+      rm -f -- "$tmp"
+      return 1
+    fi
+    sync_file "$tmp"
+    if ! mv -f -- "$tmp" "$manual_dir/$dest"; then
+      rm -f -- "$tmp"
+      return 1
+    fi
+    RESCUED_BACKUP_PATH="$manual_dir/$dest"
+    RESCUED_BACKUP_ORIGINAL_TIME="$original_time"
+    return 0
+  done
+  return 2
+}
+
+prune_old_databases() {
+  local release_dir="$1" now cutoff entry ts epoch list
+  [[ -n "$release_dir" ]] || return 1
+  now="$(date -u +%s)"
+  cutoff=$((now - 30 * 24 * 3600))
+  if ! list="$(psql_admin "$release_dir" "SELECT datname FROM pg_database WHERE datname ~ '^npatrol_old_[0-9]{14}$';" 2>/dev/null)"; then
+    warn "อ่านรายการฐานข้อมูล npatrol_old_* เพื่อลบฐานที่เกิน 30 วันไม่สำเร็จ"
+    return 0
+  fi
+  while IFS= read -r entry; do
+    entry="${entry%$'\r'}"
+    [[ -n "$entry" ]] || continue
+    is_safe_db_name "$entry" || continue
+    if [[ ! "$entry" =~ ^npatrol_old_([0-9]{4})([0-9]{2})([0-9]{2})([0-9]{2})([0-9]{2})([0-9]{2})$ ]]; then
+      continue
+    fi
+    ts="${BASH_REMATCH[1]}-${BASH_REMATCH[2]}-${BASH_REMATCH[3]} ${BASH_REMATCH[4]}:${BASH_REMATCH[5]}:${BASH_REMATCH[6]}"
+    if ! epoch="$(date -u -d "$ts" +%s 2>/dev/null)"; then
+      continue
+    fi
+    if (( epoch < cutoff )); then
+      terminate_db_connections "$release_dir" "$entry" >/dev/null 2>&1 || true
+      if ! psql_admin "$release_dir" "DROP DATABASE IF EXISTS \"$entry\";" >/dev/null 2>&1; then
+        warn "ลบฐานข้อมูลเก่า $entry ไม่สำเร็จ"
+      fi
+    fi
+  done <<< "$list"
+  return 0
+}
+
+load_erased_user_ids() {
+  local file="$1" line id
+  ERASED_USER_IDS=()
+  if [[ -L "$file" ]]; then
+    return 1
+  fi
+  [[ -f "$file" && -r "$file" ]] || return 1
+  local -A seen=()
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    [[ -n "$line" ]] || continue
+    if [[ ! "$line" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}([[:space:]]+[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2}))?$ ]]; then
+      return 1
+    fi
+    id="${line%%[[:space:]]*}"
+    id="${id,,}"
+    if [[ -z "${seen[$id]+x}" ]]; then
+      seen[$id]=1
+      ERASED_USER_IDS+=("$id")
+    fi
+  done < "$file"
+  return 0
+}
+
+ensure_erased_users_file() {
+  local file="$1"
+  if [[ -L "$file" || ( -e "$file" && ! -f "$file" ) ]]; then
+    return 1
+  fi
+  umask 077
+  if [[ ! -f "$file" ]] && ! : > "$file"; then
+    return 1
+  fi
+  if ! chmod 600 "$file"; then
+    return 1
+  fi
+  [[ -w "$file" ]]
+}
+
+append_erased_user_id() {
+  local file="$1" id="$2"
+  id="${id,,}"
+  if grep -q -E "^$id( |$)" "$file" 2>/dev/null; then
+    return 0
+  fi
+  if [[ -s "$file" && -n "$(tail -c 1 -- "$file" 2>/dev/null)" ]]; then
+    if ! printf '\n' >> "$file"; then
+      return 1
+    fi
+  fi
+  if ! printf '%s %s\n' "$id" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$file"; then
+    return 1
+  fi
+  sync_file "$file"
+}
+
+load_db_erased_user_ids() {
+  local release_dir="$1" db="$2" list line id
+  DB_ERASED_USER_IDS=()
+  if ! list="$(psql_db "$release_dir" "$db" "SELECT id FROM \"user\" WHERE display_name = 'ผู้ใช้ที่ลบแล้ว' AND employee_code LIKE 'ERASED-%' ORDER BY id;" 2>/dev/null)"; then
+    return 1
+  fi
+  local -A seen=()
+  while IFS= read -r line; do
+    line="${line%$'\r'}"
+    [[ -n "$line" ]] || continue
+    id="${line,,}"
+    if [[ ! "$id" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; then
+      return 1
+    fi
+    if [[ -z "${seen[$id]+x}" ]]; then
+      seen[$id]=1
+      DB_ERASED_USER_IDS+=("$id")
+    fi
+  done <<< "$list"
+  return 0
+}
+
+sync_erased_users_from_db() {
+  local release_dir="$1" db="$2" file="$3" id
+  load_db_erased_user_ids "$release_dir" "$db" || return 1
+  if (( ${#DB_ERASED_USER_IDS[@]} == 0 )); then
+    return 0
+  fi
+  ensure_erased_users_file "$file" || return 1
+  for id in "${DB_ERASED_USER_IDS[@]}"; do
+    append_erased_user_id "$file" "$id" || return 1
+  done
+  return 0
+}
+
+prepare_restore_erased_ids() {
+  local release_dir="$1" file="$2" db_ok=1 id append_ok=1
+  DB_ERASED_USER_IDS=()
+  ERASED_USER_IDS=()
+  if [[ -L "$file" ]]; then
+    return 1
+  fi
+  if ! load_db_erased_user_ids "$release_dir" "npatrol"; then
+    db_ok=0
+    if [[ -e "$file" ]]; then
+      warn "อ่านฐานข้อมูลปัจจุบันเพื่อเติมรายการลบข้อมูลไม่สำเร็จ จะใช้ไฟล์ $file ที่มีอยู่ต่อ ให้ตรวจ npatrol status และ npatrol logs"
+    else
+      warn "อ่านฐานข้อมูลปัจจุบันเพื่อเติมรายการลบข้อมูลไม่สำเร็จ และไม่พบไฟล์ $file จึงไม่มีรายการลบข้อมูลให้ใช้ต่อ ให้ตรวจ npatrol status และ npatrol logs"
+    fi
+  fi
+  if (( db_ok == 1 )) && (( ${#DB_ERASED_USER_IDS[@]} > 0 )); then
+    if ! ensure_erased_users_file "$file"; then
+      append_ok=0
+    else
+      for id in "${DB_ERASED_USER_IDS[@]}"; do
+        if ! append_erased_user_id "$file" "$id"; then
+          append_ok=0
+          break
+        fi
+      done
+    fi
+    if (( append_ok == 0 )); then
+      warn "บันทึกรายการลบข้อมูลจากฐานข้อมูลปัจจุบันลง $file ไม่สำเร็จ จะใช้รายการจากฐานข้อมูลและไฟล์ที่มีอยู่ต่อ"
+    fi
+  fi
+  if [[ -e "$file" ]]; then
+    if ! load_erased_user_ids "$file"; then
+      return 1
+    fi
+  fi
+  if (( db_ok == 1 )) && (( ${#DB_ERASED_USER_IDS[@]} > 0 )); then
+    local -A seen=()
+    for id in "${ERASED_USER_IDS[@]}"; do
+      seen[$id]=1
+    done
+    for id in "${DB_ERASED_USER_IDS[@]}"; do
+      if [[ -z "${seen[$id]+x}" ]]; then
+        seen[$id]=1
+        ERASED_USER_IDS+=("$id")
+      fi
+    done
+  fi
+  return 0
+}
+
+restore_admin_loss() {
+  local before="$1" after="$2" id
+  [[ -n "$before" && -n "$after" ]] || return 1
+  while IFS= read -r id; do
+    [[ -n "$id" ]] || continue
+    if [[ $'\n'"$after"$'\n' == *$'\n'"$id"$'\n'* ]]; then
+      return 0
+    fi
+  done <<< "$before"
+  return 1
+}
+
+drop_other_old_databases() {
+  local release_dir="$1" keep_db="$2" list entry
+  [[ -n "$release_dir" ]] || return 1
+  is_safe_db_name "$keep_db" || return 1
+  if ! list="$(psql_admin "$release_dir" "SELECT datname FROM pg_database WHERE datname ~ '^npatrol_old_[0-9]{14}$' AND datname <> '$keep_db';" 2>/dev/null)"; then
+    return 1
+  fi
+  while IFS= read -r entry; do
+    entry="${entry%$'\r'}"
+    [[ -n "$entry" && "$entry" != "$keep_db" ]] || continue
+    if [[ ! "$entry" =~ ^npatrol_old_[0-9]{14}$ ]]; then
+      continue
+    fi
+    is_safe_db_name "$entry" || continue
+    terminate_db_connections "$release_dir" "$entry" >/dev/null 2>&1 || true
+    psql_admin "$release_dir" "DROP DATABASE IF EXISTS \"$entry\";" >/dev/null 2>&1 || true
+  done <<< "$list"
+  return 0
+}
+
+collect_restore_review_rounds() {
+  local release_dir="$1" ids_sql="" id out line
+  RESTORE_REVIEW_ROUNDS=()
+  if [[ $# -le 1 ]]; then
+    return 0
+  fi
+  shift
+  for id in "$@"; do
+    if [[ ! "$id" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
+      return 1
+    fi
+    if [[ -n "$ids_sql" ]]; then
+      ids_sql+=","
+    fi
+    ids_sql+="'$id'::uuid"
+  done
+  if [[ -z "$ids_sql" ]]; then
+    return 0
+  fi
+  if ! out="$(psql_db "$release_dir" "npatrol_restore" "SELECT concat_ws('|', r.id, to_char(r.expected_start AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') || ' UTC') FROM patrol_round r JOIN site s ON s.id = r.site_id JOIN \"user\" u ON u.org_id = s.org_id WHERE u.id IN ($ids_sql) AND r.excuse_reason IS NOT NULL AND u.display_name <> 'ผู้ใช้ที่ลบแล้ว' AND (strpos(r.excuse_reason, u.display_name) > 0 OR strpos(r.excuse_reason, u.employee_code) > 0 OR (u.username IS NOT NULL AND u.username <> '' AND strpos(r.excuse_reason, u.username) > 0)) GROUP BY r.id, r.expected_start ORDER BY r.expected_start, r.id;" 2>/dev/null)"; then
+    return 1
+  fi
+  while IFS= read -r line; do
+    line="${line%$'\r'}"
+    if [[ -n "$line" ]]; then
+      RESTORE_REVIEW_ROUNDS+=("$line")
+    fi
+  done <<< "$out"
+  return 0
+}
+
+print_restore_review_rounds() {
+  local entry round_id round_time
+  info "รอบที่ต้องตรวจแก้ excuse_reason อีกครั้งหลังลบข้อมูลรายคน ${#RESTORE_REVIEW_ROUNDS[@]} รอบ:"
+  for entry in "${RESTORE_REVIEW_ROUNDS[@]}"; do
+    [[ -n "$entry" ]] || continue
+    round_id="${entry%%|*}"
+    round_time="${entry#*|}"
+    info "- $round_time (รอบ $round_id)"
+  done
+}
+
+restore_erase_schema_ok() {
+  local release_dir="$1" missing
+  if ! missing="$(psql_db "$release_dir" "npatrol_restore" "SELECT count(*) FROM (VALUES
+    ('user','id'),('user','display_name'),('user','employee_code'),('user','username'),
+    ('user','pin_hash'),('user','password_hash'),('user','active'),('user','org_admin'),
+    ('user','session_version'),('refresh_token','user_id'),('site_member','user_id'),
+    ('scan','id'),('scan','user_id'),('scan','uploaded_by'),('scan','device_id'),
+    ('scan','lat'),('scan','lng'),('scan','accuracy_m'),('scan','note'),
+    ('audit_log','target_id'),('audit_log','details'),
+    ('patrol_round','expected_start'),('patrol_round','excuse_reason')
+  ) AS required(t,c)
+  WHERE NOT EXISTS (
+    SELECT 1 FROM information_schema.columns ic
+    WHERE ic.table_schema = 'public' AND ic.table_name = required.t AND ic.column_name = required.c
+  );")"; then
+    return 1
+  fi
+  [[ "$missing" == "0" ]]
+}
+
+erase_users_in_restore_db() {
+  local release_dir="$1" id ids_sql="" sql_file
+  if [[ $# -le 1 ]]; then
+    return 0
+  fi
+  shift
+  for id in "$@"; do
+    if [[ ! "$id" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
+      return 1
+    fi
+    if [[ -n "$ids_sql" ]]; then
+      ids_sql+=","
+    fi
+    ids_sql+="'$id'::uuid"
+  done
+  sql_file="$(mktemp)"
+  chmod 600 "$sql_file"
+  cat > "$sql_file" <<'SQL'
+CREATE OR REPLACE FUNCTION pg_temp.npatrol_has_token(haystack text, needle text)
+RETURNS boolean LANGUAGE plpgsql AS $fn$
+DECLARE
+  pos int := 1;
+  idx int;
+  before_c text;
+  after_c text;
+BEGIN
+  IF haystack IS NULL OR needle IS NULL OR length(needle) < 4 THEN
+    RETURN false;
+  END IF;
+  LOOP
+    idx := strpos(substr(haystack, pos), needle);
+    EXIT WHEN idx = 0;
+    idx := pos + idx - 1;
+    before_c := CASE WHEN idx > 1 THEN substr(haystack, idx - 1, 1) ELSE '' END;
+    after_c := CASE WHEN idx + length(needle) <= length(haystack) THEN substr(haystack, idx + length(needle), 1) ELSE '' END;
+    IF (before_c = '' OR before_c !~ '^[0-9A-Za-z]$')
+       AND (after_c = '' OR after_c !~ '^[0-9A-Za-z]$') THEN
+      RETURN true;
+    END IF;
+    pos := idx + 1;
+  END LOOP;
+  RETURN false;
+END;
+$fn$;
+CREATE OR REPLACE FUNCTION pg_temp.npatrol_scrub_json(j jsonb, vals text[])
+RETURNS jsonb LANGUAGE plpgsql AS $fn$
+DECLARE
+  k text;
+  v jsonb;
+  newv jsonb;
+  result jsonb;
+  s text;
+  val text;
+BEGIN
+  IF j IS NULL THEN
+    RETURN NULL;
+  END IF;
+  IF jsonb_typeof(j) = 'object' THEN
+    result := '{}'::jsonb;
+    FOR k, v IN SELECT key, value FROM jsonb_each(j) LOOP
+      newv := NULL;
+      IF lower(k) IN ('displayname', 'display_name', 'employeecode', 'employee_code', 'username') THEN
+        CONTINUE;
+      END IF;
+      IF lower(k) = 'reason' AND jsonb_typeof(v) = 'string' THEN
+        FOREACH val IN ARRAY vals LOOP
+          IF val IS NOT NULL AND val <> '' AND strpos(v #>> '{}', val) > 0 THEN
+            newv := to_jsonb('[ลบแล้ว]'::text);
+            EXIT;
+          END IF;
+        END LOOP;
+        IF newv IS NOT NULL THEN
+          result := result || jsonb_build_object(k, newv);
+          CONTINUE;
+        END IF;
+      END IF;
+      newv := pg_temp.npatrol_scrub_json(v, vals);
+      IF newv IS NOT NULL THEN
+        result := result || jsonb_build_object(k, newv);
+      END IF;
+    END LOOP;
+    RETURN result;
+  ELSIF jsonb_typeof(j) = 'array' THEN
+    result := '[]'::jsonb;
+    FOR v IN SELECT value FROM jsonb_array_elements(j) LOOP
+      newv := pg_temp.npatrol_scrub_json(v, vals);
+      IF newv IS NOT NULL THEN
+        result := result || jsonb_build_array(newv);
+      END IF;
+    END LOOP;
+    RETURN result;
+  ELSIF jsonb_typeof(j) = 'string' THEN
+    s := j #>> '{}';
+    FOREACH val IN ARRAY vals LOOP
+      IF val IS NULL OR val = '' THEN
+        CONTINUE;
+      END IF;
+      IF s = val THEN
+        RETURN NULL;
+      END IF;
+      s := replace(s, val, '[ลบแล้ว]');
+    END LOOP;
+    IF s = '' THEN
+      RETURN NULL;
+    END IF;
+    RETURN to_jsonb(s);
+  ELSE
+    RETURN j;
+  END IF;
+END;
+$fn$;
+SQL
+  {
+    printf "DO \$npatrol\$\nDECLARE\n  ids uuid[] := ARRAY[%s];\n  uid uuid;\n  v_org uuid;\n  v_name text;\n  v_code text;\n  v_username text;\n  v_pin text;\n  v_pass text;\n  v_active boolean;\n  v_admin boolean;\nBEGIN\n  FOREACH uid IN ARRAY ids LOOP\n" "$ids_sql"
+    cat <<'SQL'
+    SELECT org_id, display_name, employee_code, username, pin_hash, password_hash, active, org_admin
+      INTO v_org, v_name, v_code, v_username, v_pin, v_pass, v_active, v_admin
+      FROM "user" WHERE id = uid FOR UPDATE;
+    IF NOT FOUND THEN
+      CONTINUE;
+    END IF;
+    IF v_name = 'ผู้ใช้ที่ลบแล้ว' AND v_code LIKE 'ERASED-%' AND v_username IS NULL
+       AND v_pin IS NULL AND v_pass IS NULL AND v_active = false AND v_admin = false THEN
+      CONTINUE;
+    END IF;
+    UPDATE audit_log
+       SET details = pg_temp.npatrol_scrub_json(details, ARRAY[v_name, v_code, v_username])
+     WHERE target_id = uid AND details IS NOT NULL;
+    UPDATE audit_log a
+       SET details = jsonb_set(a.details, '{reason}', to_jsonb('[ลบแล้ว]'::text))
+     WHERE a.org_id = v_org
+       AND a.target_id IS DISTINCT FROM uid
+       AND a.details IS NOT NULL
+       AND a.details ? 'reason'
+       AND jsonb_typeof(a.details->'reason') = 'string'
+       AND EXISTS (
+         SELECT 1 FROM unnest(ARRAY[v_name, v_code, v_username]) AS s(val)
+         WHERE s.val IS NOT NULL AND s.val <> ''
+           AND pg_temp.npatrol_has_token(a.details->>'reason', s.val)
+       );
+    UPDATE scan SET lat = NULL, lng = NULL, accuracy_m = NULL, note = NULL WHERE user_id = uid;
+    UPDATE scan SET device_id = 'erased-' || md5(random()::text || id::text || clock_timestamp()::text)
+     WHERE user_id = uid OR uploaded_by = uid;
+    UPDATE refresh_token SET replaced_by = NULL WHERE user_id = uid;
+    DELETE FROM refresh_token WHERE user_id = uid;
+    DELETE FROM site_member WHERE user_id = uid;
+    UPDATE "user"
+       SET display_name = 'ผู้ใช้ที่ลบแล้ว',
+           employee_code = 'ERASED-' || upper(md5(random()::text || id::text || clock_timestamp()::text)),
+           username = NULL,
+           pin_hash = NULL,
+           password_hash = NULL,
+           active = false,
+           org_admin = false,
+           session_version = session_version + 1
+     WHERE id = uid;
+  END LOOP;
+END
+$npatrol$;
+SQL
+  } >> "$sql_file"
+  if ! run_compose_stdin "$release_dir" exec -T postgres psql -U npatrol -d npatrol_restore -v ON_ERROR_STOP=1 -tA < "$sql_file" >/dev/null; then
+    rm -f -- "$sql_file"
+    return 1
+  fi
+  rm -f -- "$sql_file"
+  return 0
+}
+
+backup_impl() {
+  local kind="$1" backup_dir status_msg
+  local release_dir
+  release_dir="$(current_release_dir)" || {
+    ping_backup_result 0
+    printf 'ผิดพลาด: ไม่พบ current release ให้ตรวจการติดตั้ง\n' >&2
+    return 1
+  }
+  backup_dir="$(env_get BACKUP_DIR)"
+  if [[ -z "$backup_dir" || ! -d "$backup_dir" || ! -f "$backup_dir/.npatrol-backup" ]]; then
+    ping_backup_result 0
+    printf 'ผิดพลาด: ไม่พบไฟล์หมาย %s/.npatrol-backup แปลว่าโฟลเดอร์สำรองถูกย้ายหรือลบ หรือที่เก็บสำรองภายนอกหลุด ให้ตรวจการเชื่อมต่อแล้วลองใหม่\n' "${backup_dir:-BACKUP_DIR}" >&2
+    return 1
+  fi
+  local recent_dir daily_dir manual_dir
+  recent_dir="$backup_dir/recent"
+  daily_dir="$backup_dir/daily"
+  manual_dir="$backup_dir/manual"
+  umask 077
+  mkdir -p "$recent_dir" "$daily_dir" "$manual_dir"
+  chmod 700 "$backup_dir" "$recent_dir" "$daily_dir" "$manual_dir"
+
+  local ts day target_dir file_name tmp_path dump_timeout remaining
+  dump_timeout="$BACKUP_TIMEOUT"
+  if [[ "$BACKUP_DEADLINE" -gt 0 ]]; then
+    remaining=$((BACKUP_DEADLINE - SECONDS))
+    if (( remaining <= 0 )); then
+      ping_backup_result 0
+      printf 'ผิดพลาด: หมดเวลาสำรองข้อมูล (4 นาที) ก่อนเริ่ม pg_dump ให้ตรวจการทำงานที่ค้างอยู่\n' >&2
+      return 1
+    fi
+    dump_timeout="$remaining"
+  fi
+  ts="$(date -u +%Y%m%d-%H%M%S)"
+  day="$(date -u +%F)"
+  if [[ "$kind" == "manual" ]]; then
+    target_dir="$manual_dir"
+    file_name="npatrol-manual-${ts}.dump"
+  else
+    target_dir="$recent_dir"
+    file_name="npatrol-recent-${ts}.dump"
+  fi
+  tmp_path="$target_dir/.tmp-${file_name}.$$"
+
+  compose_build_args "$release_dir"
+  if ! timeout "$dump_timeout" docker compose "${COMPOSE_ARGS[@]}" exec -T postgres \
+    pg_dump -Fc -U npatrol -d npatrol > "$tmp_path" < /dev/null; then
+    rm -f -- "$tmp_path"
+    ping_backup_result 0
+    printf 'ผิดพลาด: pg_dump ไม่สำเร็จ (อาจเกินเวลา %s วินาที หรือ postgres ไม่ทำงาน) ให้ตรวจ npatrol status และ npatrol logs\n' "$dump_timeout" >&2
+    return 1
+  fi
+  if [[ ! -s "$tmp_path" ]]; then
+    rm -f -- "$tmp_path"
+    ping_backup_result 0
+    printf 'ผิดพลาด: ไฟล์สำรองที่ได้ว่างเปล่า ไม่บันทึกเป็นไฟล์จริง\n' >&2
+    return 1
+  fi
+  if ! run_compose_stdin "$release_dir" exec -T postgres pg_restore --list < "$tmp_path" >/dev/null 2>&1; then
+    rm -f -- "$tmp_path"
+    ping_backup_result 0
+    printf 'ผิดพลาด: ตรวจไฟล์สำรองด้วย pg_restore --list ไม่ผ่าน ไม่บันทึกเป็นไฟล์จริง\n' >&2
+    return 1
+  fi
+  chmod 600 "$tmp_path"
+  sync_file "$tmp_path"
+  if ! mv -f -- "$tmp_path" "$target_dir/$file_name"; then
+    rm -f -- "$tmp_path"
+    ping_backup_result 0
+    printf 'ผิดพลาด: เปลี่ยนชื่อไฟล์สำรองเป็นชื่อจริงไม่สำเร็จ ตรวจสิทธิ์และพื้นที่ของ BACKUP_DIR\n' >&2
+    return 1
+  fi
+  status_msg="บันทึกไฟล์สำรองแล้ว: $target_dir/$file_name"
+
+  if [[ "$kind" != "manual" ]]; then
+    local daily_name daily_path daily_tmp
+    daily_name="npatrol-daily-${day}.dump"
+    daily_path="$daily_dir/$daily_name"
+    if [[ ! -f "$daily_path" ]]; then
+      daily_tmp="$daily_dir/.tmp-${daily_name}.$$"
+      if ! cp -- "$target_dir/$file_name" "$daily_tmp"; then
+        rm -f -- "$daily_tmp"
+        ping_backup_result 0
+        printf 'ผิดพลาด: คัดลอกไฟล์สำรองรายวันไม่สำเร็จ ตรวจพื้นที่ของ BACKUP_DIR\n' >&2
+        return 1
+      fi
+      chmod 600 "$daily_tmp"
+      sync_file "$daily_tmp"
+      if ! mv -f -- "$daily_tmp" "$daily_path"; then
+        rm -f -- "$daily_tmp"
+        ping_backup_result 0
+        printf 'ผิดพลาด: เปลี่ยนชื่อไฟล์สำรองรายวันไม่สำเร็จ ตรวจสิทธิ์ของ BACKUP_DIR\n' >&2
+        return 1
+      fi
+    fi
+  fi
+
+  if ! sync_erased_users_from_db "$release_dir" "npatrol" "$backup_dir/erased-users"; then
+    ping_backup_result 0
+    printf 'ผิดพลาด: บันทึกไฟล์สำรองแล้วแต่ซิงก์รายการลบข้อมูลลง %s/erased-users ไม่สำเร็จ ให้ตรวจสิทธิ์และพื้นที่ของ BACKUP_DIR แล้วรัน npatrol backup ซ้ำ\n' "$backup_dir" >&2
+    return 1
+  fi
+
+  prune_recent "$recent_dir"
+  prune_daily "$daily_dir"
+  prune_manual "$manual_dir"
+  prune_old_databases "$release_dir"
+  ping_backup_result 1
+  info "$status_msg"
+  return 0
+}
+
+reconcile_version_state() {
+  local env_ver current_ver prev new rollback_ok
+  if [[ -f "$JOURNAL_FILE" ]]; then
+    prev="$(file_get_value "$JOURNAL_FILE" PREVIOUS)"
+    new="$(file_get_value "$JOURNAL_FILE" TARGET)"
+    if is_valid_version "$prev" && [[ -d "$RELEASES_DIR/$prev" ]]; then
+      warn "พบการเปลี่ยนเวอร์ชันที่ยังไม่เสร็จ (เป้าหมาย ${new:-ไม่ทราบ}) กำลังกลับไปเวอร์ชัน $prev"
+      rollback_ok=0
+      if switch_and_start_version local "$prev" 120; then
+        rollback_ok=1
+      else
+        warn "กลับไปเวอร์ชัน $prev แล้วแต่ service ในเครื่อง (postgres, api, web) หรือ api ยังไม่พร้อม จะเก็บไฟล์สถานะไว้ให้คำสั่งถัดไปลองต่อ"
+      fi
+      if [[ "$rollback_ok" -eq 1 ]]; then
+        clear_journal
+      fi
+    else
+      warn "พบไฟล์สถานะการเปลี่ยนเวอร์ชันที่เสียหายและไม่พบ release เดิม ลบไฟล์สถานะออก"
+      clear_journal
+    fi
+  fi
+  env_ver="$(env_get NPATROL_VERSION)"
+  current_ver="$(current_version || true)"
+  if [[ -n "$env_ver" && -n "$current_ver" && "$env_ver" != "$current_ver" ]]; then
+    if [[ -d "$RELEASES_DIR/$current_ver" ]]; then
+      warn "NPATROL_VERSION ใน .env ($env_ver) ไม่ตรงกับ current ($current_ver) กำลังแก้ .env ให้ตรงกับ current"
+      set_env_version "$current_ver"
+    elif is_valid_version "$env_ver" && [[ -d "$RELEASES_DIR/$env_ver" ]]; then
+      warn "current ไม่ตรงกับ NPATROL_VERSION ใน .env ($env_ver) กำลังแก้ current ให้ตรง"
+      set_current_link "$env_ver"
+    else
+      die "NPATROL_VERSION ใน .env และ current ไม่ตรงกันและไม่พบ release ที่ใช้ได้ ให้ติดตั้งใหม่หรือกู้คืนจาก backup"
+    fi
+  fi
+  if [[ -z "$(env_get NPATROL_VERSION)" || -z "$(current_version || true)" ]]; then
+    die "ไม่พบเวอร์ชันใน .env หรือ current ให้ตรวจ npatrol doctor"
+  fi
+  env_ver="$(env_get NPATROL_VERSION)"
+  current_ver="$(current_version)"
+  if [[ "$env_ver" != "$current_ver" ]]; then
+    die "NPATROL_VERSION ใน .env ($env_ver) ไม่ตรงกับ current ($current_ver) หยุดเพื่อป้องกันข้อมูลเสียหาย"
+  fi
+}
+
+switch_and_start_version() {
+  local mode="$1" version="$2" timeout="$3" release_dir deadline remaining
+  release_dir="$RELEASES_DIR/$version"
+  [[ -d "$release_dir" ]] || return 1
+  set_env_version "$version" || return 1
+  set_current_link "$version" || return 1
+  deadline=$((SECONDS + timeout))
+  compose_build_args "$release_dir"
+  if ! timeout -k 10 "$timeout" docker compose "${COMPOSE_ARGS[@]}" up -d < /dev/null; then
+    return 1
+  fi
+  remaining=$((deadline - SECONDS))
+  if (( remaining <= 0 )); then
+    return 1
+  fi
+  wait_version_ready "$mode" "$release_dir" "$version" "$remaining"
+}
+
+on_update_signal() {
+  if [[ "$TRAP_HANDLING" -ne 0 ]]; then
+    return 0
+  fi
+  TRAP_HANDLING=1
+  warn "ถูกขัดจังหวะ กำลังกลับเวอร์ชันเดิม $TRAP_CURRENT"
+  if update_rollback_version "$TRAP_CURRENT" "$TRAP_TARGET" "$TRAP_CREATED"; then
+    exit 130
+  fi
+  exit 1
+}
+
+on_rollback_signal() {
+  if [[ "$TRAP_HANDLING" -ne 0 ]]; then
+    return 0
+  fi
+  TRAP_HANDLING=1
+  warn "ถูกขัดจังหวะ กำลังกลับเป็นเวอร์ชัน $TRAP_CURRENT"
+  if switch_and_start_version local "$TRAP_CURRENT" 120; then
+    clear_journal
+    exit 130
+  fi
+  exit 1
+}
+
+pull_release_images() {
+  local release_dir="$1" version="$2" images image
+  local -a image_list=()
+  if ! images="$(
+    export NPATROL_VERSION="$version"
+    run_compose "$release_dir" config --images
+  )"; then
+    return 1
+  fi
+  mapfile -t image_list <<< "$images"
+  for image in "${image_list[@]}"; do
+    [[ -n "$image" ]] || continue
+    if ! docker image inspect "$image" >/dev/null 2>&1 < /dev/null; then
+      if ! docker pull "$image" < /dev/null; then
+        return 1
+      fi
+    fi
+  done
+  return 0
+}
+
+update_rollback_version() {
+  local previous="$1" failed="$2" new_created="$3"
+  warn "กำลังกลับไปเวอร์ชันเดิม $previous โดยใช้ฐานข้อมูลปัจจุบัน (ไม่กู้ backup อัตโนมัติ)"
+  if ! switch_and_start_version local "$previous" 120; then
+    return 1
+  fi
+  if [[ "$new_created" -eq 1 && "$failed" != "$previous" ]]; then
+    if ! remove_release_version_dir "$failed"; then
+      warn "ลบ release ที่อัปเดตไม่สำเร็จไม่สำเร็จ (ไม่กระทบระบบที่กลับมาแล้ว): $failed"
+    fi
+  fi
+  clear_journal
+  return 0
+}
+
+cmd_update() {
+  require_root "$@"
+  if [[ $# -ne 1 ]]; then
+    die "วิธีใช้: npatrol update <เวอร์ชัน> เช่น npatrol update v0.1.1"
+  fi
+  local version="$1"
+  is_valid_version "$version" || die "รูปแบบเวอร์ชันไม่ถูกต้อง (ต้องเช่น v0.1.1): $version"
+  require_installed
+
+  local day hour
+  day="$(date +%u)"
+  hour="$(date +%H)"
+  if (( day >= 6 || 10#$hour < 10 || 10#$hour >= 16 )); then
+    warn "ขณะนี้นอกเวลาที่แนะนำให้อัปเดต (จันทร์-ศุกร์ 10:00-16:00) เพราะมีคนใช้งานน้อยกว่า ควรอัปเดตในเวลาทำการถ้าไม่เร่งด่วน"
+    printf 'พิมพ์ YES เพื่อดำเนินการต่อ: \n' >&2
+    local confirm=""
+    if ! IFS= read -r confirm; then
+      confirm=""
+    fi
+    if [[ "$confirm" != "YES" ]]; then
+      die "ยกเลิกการอัปเดตแล้ว ระบบเดิมไม่ได้เปลี่ยน"
+    fi
+  fi
+
+  acquire_lock "$NORMAL_LOCK_TIMEOUT"
+  reconcile_version_state
+  local current
+  current="$(current_version)" || die "ไม่พบเวอร์ชันปัจจุบันใน current"
+  if [[ "$current" == "$version" ]]; then
+    die "ระบบกำลังทำงานเวอร์ชัน $version อยู่แล้ว"
+  fi
+  make_workdir
+  local download_dir extract_dir tar_path
+  download_dir="$WORKDIR/download"
+  extract_dir="$WORKDIR/extract"
+  mkdir -p "$download_dir"
+  chmod 700 "$download_dir"
+  tar_path="$(download_release "$version" "$download_dir")"
+  if ! extract_release_tarball "$tar_path" "$extract_dir"; then
+    die "ไฟล์ release $version ไม่ผ่านการตรวจ หยุดก่อนแตะระบบเดิม"
+  fi
+
+  if ! pull_release_images "$extract_dir" "$version"; then
+    die "pull image เวอร์ชัน $version ไม่สำเร็จ หยุดก่อนแตะระบบเดิม"
+  fi
+
+  if ! backup_impl manual; then
+    die "สำรองข้อมูลก่อนอัปเดตไม่สำเร็จ (ลงโฟลเดอร์ manual) หยุดก่อนเปลี่ยนเวอร์ชัน"
+  fi
+
+  local new_dir_existed=0
+  if [[ -d "$RELEASES_DIR/$version" ]]; then
+    new_dir_existed=1
+  fi
+  install_release_dir "$extract_dir" "$version"
+  local new_created=0
+  if [[ "$new_dir_existed" -eq 0 ]]; then
+    new_created=1
+  fi
+
+  write_journal "$current" "$version"
+  TRAP_CURRENT="$current"
+  TRAP_TARGET="$version"
+  TRAP_CREATED="$new_created"
+  TRAP_HANDLING=0
+  trap on_update_signal INT TERM HUP
+
+  if ! switch_and_start_version external "$version" 120; then
+    warn "อัปเดต $version ไม่ผ่าน health หรือเริ่ม service ไม่สำเร็จ"
+    if update_rollback_version "$current" "$version" "$new_created"; then
+      trap - INT TERM HUP
+      die "อัปเดต $version ไม่สำเร็จ กลับเป็นเวอร์ชัน $current แล้ว ฐานข้อมูลปัจจุบันยังอยู่และไม่ได้กู้ backup"
+    else
+      trap - INT TERM HUP
+      die "อัปเดต $version ไม่สำเร็จและกลับเป็นเวอร์ชัน $current ไม่สำเร็จ ให้ตรวจ npatrol doctor และ npatrol logs ทันที"
+    fi
+  fi
+  trap - INT TERM HUP
+  clear_journal
+  write_previous_version "$current"
+  prune_releases "$version" "$current"
+  info "อัปเดตเป็นเวอร์ชัน $version สำเร็จ (เวอร์ชันก่อนหน้า $current ถูกเก็บไว้ ใช้ npatrol rollback เพื่อย้อนกลับ)"
+}
+
+cmd_rollback() {
+  require_root "$@"
+  require_installed
+  acquire_lock "$NORMAL_LOCK_TIMEOUT"
+  reconcile_version_state
+  local current previous
+  current="$(current_version)" || die "ไม่พบเวอร์ชันปัจจุบัน"
+  if ! previous="$(find_previous_version "$current")"; then
+    die "ไม่พบ release ของเวอร์ชันก่อนหน้าให้ย้อนกลับ (มีเพียง $current)"
+  fi
+  info "กำลังย้อนจากเวอร์ชัน $current ไปเวอร์ชัน $previous โดยใช้ฐานข้อมูลปัจจุบัน (ไม่กู้ backup)"
+  write_journal "$current" "$previous"
+  TRAP_CURRENT="$current"
+  TRAP_TARGET="$previous"
+  TRAP_CREATED=0
+  TRAP_HANDLING=0
+  trap on_rollback_signal INT TERM HUP
+  if ! switch_and_start_version local "$previous" 120; then
+    warn "ย้อนเป็นเวอร์ชัน $previous ไม่ผ่าน health กำลังกลับเป็นเวอร์ชัน $current"
+    if switch_and_start_version local "$current" 120; then
+      trap - INT TERM HUP
+      clear_journal
+      die "ย้อนเวอร์ชันไม่สำเร็จ ระบบกลับมาอยู่เวอร์ชัน $current แล้ว ให้ตรวจ npatrol doctor และ npatrol logs"
+    else
+      trap - INT TERM HUP
+      die "ย้อนเวอร์ชันไม่สำเร็จและกลับเป็น $current ก็ไม่ผ่าน health ให้ตรวจ npatrol doctor และ npatrol logs ทันที"
+    fi
+  fi
+  trap - INT TERM HUP
+  write_previous_version "$current"
+  prune_releases "$previous" "$current"
+  clear_journal
+  info "ย้อนเป็นเวอร์ชัน $previous สำเร็จ ฐานข้อมูลปัจจุบันยังอยู่และไม่ได้กู้ backup"
+}
+
+psql_admin() {
+  local release_dir="$1" sql="$2"
+  run_compose "$release_dir" exec -T postgres psql -U npatrol -d postgres -v ON_ERROR_STOP=1 -tA -c "$sql"
+}
+
+psql_db() {
+  local release_dir="$1" db="$2" sql="$3"
+  run_compose "$release_dir" exec -T postgres psql -U npatrol -d "$db" -v ON_ERROR_STOP=1 -tA -c "$sql"
+}
+
+terminate_db_connections() {
+  local release_dir="$1" db="$2"
+  local sql
+  sql="SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '$db' AND pid <> pg_backend_pid();"
+  psql_admin "$release_dir" "$sql" >/dev/null
+}
+
+drop_database_if_exists() {
+  local release_dir="$1" db="$2"
+  is_safe_db_name "$db" || return 1
+  terminate_db_connections "$release_dir" "$db" || true
+  psql_admin "$release_dir" "DROP DATABASE IF EXISTS \"$db\";" >/dev/null
+}
+
+restore_start_api() {
+  local release_dir="$1" version="$2" deadline remaining
+  deadline=$((SECONDS + 120))
+  compose_build_args "$release_dir"
+  if ! timeout -k 10 120 docker compose "${COMPOSE_ARGS[@]}" up -d < /dev/null; then
+    return 1
+  fi
+  remaining=$((deadline - SECONDS))
+  if (( remaining <= 0 )); then
+    return 1
+  fi
+  wait_version_ready local "$release_dir" "$version" "$remaining"
+}
+
+restore_reopen_old() {
+  local release_dir="$1" version="$2" old_db="$3" names_changed="$4"
+  if [[ "$names_changed" -eq 1 ]]; then
+    if ! run_compose "$release_dir" stop api >/dev/null 2>&1; then
+      warn "หยุด api ก่อนกลับชื่อฐานข้อมูลเดิมไม่สำเร็จ"
+    fi
+    if ! terminate_db_connections "$release_dir" "npatrol" >/dev/null 2>&1; then
+      warn "ปิดการเชื่อมต่อฐานข้อมูลใหม่ก่อนกลับชื่อไม่สำเร็จ"
+    fi
+    if ! psql_admin "$release_dir" "ALTER DATABASE npatrol RENAME TO npatrol_restore; ALTER DATABASE \"$old_db\" RENAME TO npatrol;" >/dev/null 2>&1; then
+      warn "กลับชื่อฐานข้อมูลเดิมไม่สำเร็จ ให้ตรวจ npatrol status และฐานข้อมูลทันที"
+    fi
+  fi
+  if ! restore_start_api "$release_dir" "$version" >/dev/null 2>&1; then
+    warn "เปิด api กลับด้วยเวอร์ชัน $version ไม่สำเร็จ ให้ตรวจ npatrol doctor และ npatrol logs"
+  fi
+}
+
+on_restore_signal() {
+  if [[ "$RESTORE_HANDLING" -ne 0 ]]; then
+    return 0
+  fi
+  RESTORE_HANDLING=1
+  warn "ถูกขัดจังหวะระหว่างกู้คืน กำลังกลับไปใช้ฐานข้อมูลเดิมและเปิด api กลับ"
+  restore_reopen_old "$RESTORE_RELEASE_DIR" "$RESTORE_VERSION" "$RESTORE_OLD_DB" "$RESTORE_NAMES_CHANGED"
+  exit 130
+}
+
+restore_swap_databases() {
+  local release_dir="$1" version="$2" old_db="$3"
+  RESTORE_RELEASE_DIR="$release_dir"
+  RESTORE_VERSION="$version"
+  RESTORE_OLD_DB="$old_db"
+  RESTORE_NAMES_CHANGED=0
+  RESTORE_HANDLING=0
+  trap on_restore_signal INT TERM HUP
+  if ! run_compose "$release_dir" stop api; then
+    restore_reopen_old "$release_dir" "$version" "$old_db" 0
+    trap - INT TERM HUP
+    return 1
+  fi
+  if ! terminate_db_connections "$release_dir" "npatrol"; then
+    restore_reopen_old "$release_dir" "$version" "$old_db" 0
+    trap - INT TERM HUP
+    return 1
+  fi
+  if ! terminate_db_connections "$release_dir" "npatrol_restore"; then
+    restore_reopen_old "$release_dir" "$version" "$old_db" 0
+    trap - INT TERM HUP
+    return 1
+  fi
+  RESTORE_NAMES_CHANGED=1
+  if ! psql_admin "$release_dir" "ALTER DATABASE npatrol RENAME TO \"$old_db\"; ALTER DATABASE npatrol_restore RENAME TO npatrol;" >/dev/null; then
+    RESTORE_NAMES_CHANGED=0
+    restore_reopen_old "$release_dir" "$version" "$old_db" 0
+    trap - INT TERM HUP
+    return 1
+  fi
+  if ! restore_start_api "$release_dir" "$version"; then
+    restore_reopen_old "$release_dir" "$version" "$old_db" 1
+    trap - INT TERM HUP
+    return 1
+  fi
+  trap - INT TERM HUP
+  return 0
+}
+
+cmd_restore() {
+  require_root "$@"
+  local file="" force=0 arg
+  for arg in "$@"; do
+    case "$arg" in
+      --force)
+        force=1
+        ;;
+      -*)
+        die "ไม่รู้จักตัวเลือก: $arg (วิธีใช้: npatrol restore <ไฟล์> [--force])"
+        ;;
+      *)
+        if [[ -n "$file" ]]; then
+          die "ระบุไฟล์ได้ครั้งเดียว (วิธีใช้: npatrol restore <ไฟล์> [--force])"
+        fi
+        file="$arg"
+        ;;
+    esac
+  done
+  if [[ -z "$file" ]]; then
+    die "วิธีใช้: npatrol restore <ไฟล์สำรอง> [--force]"
+  fi
+  if [[ ! -f "$file" || ! -r "$file" || ! -s "$file" ]]; then
+    die "ไม่พบไฟล์สำรองหรืออ่านไม่ได้: $file ระบบเดิมยังไม่ถูกแตะ"
+  fi
+  require_installed
+  acquire_lock "$NORMAL_LOCK_TIMEOUT"
+  reconcile_version_state
+  local version release_dir backup_dir erased_file
+  local orgs_before_admin="" orgs_without_admin=""
+  version="$(current_version)" || die "ไม่พบเวอร์ชันปัจจุบัน"
+  release_dir="$RELEASES_DIR/$version"
+  backup_dir="$(env_get BACKUP_DIR)"
+  erased_file=""
+  ERASED_USER_IDS=()
+  RESTORE_REVIEW_ROUNDS=()
+  if [[ -z "$backup_dir" || ! -d "$backup_dir" || ! -f "$backup_dir/.npatrol-backup" ]]; then
+    die "ไม่พบไฟล์หมาย ${backup_dir:-BACKUP_DIR}/.npatrol-backup แปลว่าโฟลเดอร์สำรองถูกย้ายหรือลบ หรือที่เก็บสำรองภายนอกหลุด ให้ต่อที่เก็บสำรองก่อนแล้วลองใหม่ หยุดก่อนเขียนหรือลบข้อมูลใด ระบบเดิมยังทำงานอยู่"
+  fi
+  erased_file="$backup_dir/erased-users"
+  if ! prepare_restore_erased_ids "$release_dir" "$erased_file"; then
+    die "ไฟล์รายการลบข้อมูล $erased_file เสียหรืออ่านไม่ได้ หยุดก่อนสลับฐาน ระบบเดิมยังทำงานอยู่ ให้แก้ไฟล์ $erased_file (แต่ละบรรทัดเป็น UUID ตามด้วยเวลา) แล้วลองใหม่"
+  fi
+
+  if ! run_compose_stdin "$release_dir" exec -T postgres pg_restore --list < "$file" >/dev/null 2>&1; then
+    die "ไฟล์สำรองเสียหรือไม่สมบูรณ์ (ตรวจ pg_restore --list ไม่ผ่าน) หยุดก่อนหยุด api และระบบเดิมยังทำงานอยู่"
+  fi
+  if ! run_compose "$release_dir" exec -T postgres pg_isready -U npatrol -d npatrol >/dev/null 2>&1; then
+    die "postgres ไม่พร้อมใช้งาน จึงกู้คืนไม่ได้ ให้ตรวจ npatrol status และ npatrol logs"
+  fi
+
+  drop_database_if_exists "$release_dir" "npatrol_restore"
+  psql_admin "$release_dir" "CREATE DATABASE npatrol_restore OWNER npatrol;" >/dev/null
+  if ! run_compose_stdin "$release_dir" exec -T postgres pg_restore -U npatrol -d npatrol_restore \
+    --no-owner --no-privileges --exit-on-error < "$file" >/dev/null 2>&1; then
+    drop_database_if_exists "$release_dir" "npatrol_restore"
+    die "กู้ไฟล์สำรองลงฐานข้อมูลทดสอบ npatrol_restore ไม่สำเร็จ ระบบเดิมยังทำงานอยู่"
+  fi
+
+  if (( ${#ERASED_USER_IDS[@]} > 0 )); then
+    if ! restore_erase_schema_ok "$release_dir"; then
+      drop_database_if_exists "$release_dir" "npatrol_restore"
+      die "ไฟล์สำรองใช้ schema เก่ากว่าโปรแกรม ทำให้ลบข้อมูลรายคนซ้ำไม่ได้ หยุดก่อนสลับฐาน ระบบเดิมยังทำงานอยู่"
+    fi
+    if ! orgs_before_admin="$(psql_db "$release_dir" "npatrol_restore" "SELECT org_id FROM \"user\" WHERE active AND org_admin GROUP BY org_id ORDER BY org_id;")"; then
+      drop_database_if_exists "$release_dir" "npatrol_restore"
+      die "ตรวจรายชื่อผู้ดูแลองค์กรในไฟล์สำรองไม่สำเร็จ หยุดก่อนสลับฐาน ระบบเดิมยังทำงานอยู่"
+    fi
+    if ! collect_restore_review_rounds "$release_dir" "${ERASED_USER_IDS[@]}"; then
+      drop_database_if_exists "$release_dir" "npatrol_restore"
+      die "รวบรวมรอบที่ต้องตรวจ excuse_reason ไม่สำเร็จ หยุดก่อนสลับฐาน ระบบเดิมยังทำงานอยู่"
+    fi
+    if ! erase_users_in_restore_db "$release_dir" "${ERASED_USER_IDS[@]}"; then
+      drop_database_if_exists "$release_dir" "npatrol_restore"
+      die "ลบข้อมูลรายคนซ้ำในฐานทดสอบไม่สำเร็จ หยุดก่อนสลับฐาน ระบบเดิมยังทำงานอยู่"
+    fi
+    if ! orgs_without_admin="$(psql_db "$release_dir" "npatrol_restore" "SELECT o.id FROM organization o WHERE NOT EXISTS (SELECT 1 FROM \"user\" u WHERE u.org_id = o.id AND u.active AND u.org_admin) ORDER BY o.id;")"; then
+      drop_database_if_exists "$release_dir" "npatrol_restore"
+      die "ตรวจผู้ดูแลองค์กรหลังลบข้อมูลรายคนไม่สำเร็จ หยุดก่อนสลับฐาน ระบบเดิมยังทำงานอยู่"
+    fi
+    if restore_admin_loss "$orgs_before_admin" "$orgs_without_admin"; then
+      drop_database_if_exists "$release_dir" "npatrol_restore"
+      die "ไฟล์สำรองนี้จะไม่มีผู้ดูแลองค์กรที่ใช้งานได้หลังลบข้อมูลรายคน หยุดก่อนสลับฐาน ระบบเดิมยังทำงานอยู่ ให้ใช้ไฟล์สำรองที่ใหม่กว่า"
+    fi
+  fi
+
+  local backup_scans current_scans file_time
+  backup_scans="$(psql_db "$release_dir" "npatrol_restore" "SELECT count(*) FROM scan;")"
+  if ! current_scans="$(psql_db "$release_dir" "npatrol" "SELECT count(*) FROM scan;" 2>/dev/null)"; then
+    current_scans=""
+  fi
+  file_time="$(date -r "$file" '+%Y-%m-%d %H:%M:%S %Z')"
+  info "ไฟล์สำรองเวลา: $file_time"
+  info "จำนวนสแกนในไฟล์สำรอง: $backup_scans รายการ"
+  if [[ -n "$current_scans" ]]; then
+    local lost
+    lost=$((current_scans - backup_scans))
+    if (( lost < 0 )); then
+      lost=0
+    fi
+    info "จำนวนสแกนปัจจุบัน: $current_scans รายการ (จะหายประมาณ $lost รายการ)"
+  else
+    info "อ่านจำนวนสแกนปัจจุบันไม่ได้ (ฐานข้อมูลอาจเสีย) ต้องใช้ --force ถ้าสำรองปัจจุบันไม่สำเร็จ"
+  fi
+  printf 'พิมพ์ RESTORE เพื่อยืนยันการกู้คืน: \n' >&2
+  local answer=""
+  if ! IFS= read -r answer; then
+    answer=""
+  fi
+  if [[ "$answer" != "RESTORE" ]]; then
+    drop_database_if_exists "$release_dir" "npatrol_restore"
+    die "ยกเลิกการกู้คืนแล้ว ระบบเดิมไม่ได้เปลี่ยน"
+  fi
+
+  if [[ "$force" -eq 0 ]]; then
+    if ! backup_impl manual; then
+      drop_database_if_exists "$release_dir" "npatrol_restore"
+      die "สำรองข้อมูลปัจจุบันลง manual ไม่สำเร็จ จึงหยุดก่อนสลับฐานข้อมูล ถ้าฐานข้อมูลปัจจุบันเสียให้ใช้ npatrol restore <ไฟล์> --force"
+    fi
+  else
+    warn "ข้ามการสำรองข้อมูลปัจจุบันเพราะใช้ --force"
+  fi
+
+  local old_db
+  old_db="npatrol_old_$(date -u +%Y%m%d%H%M%S)"
+  if [[ "$(psql_admin "$release_dir" "SELECT count(*) FROM pg_database WHERE datname = '$old_db';")" != "0" ]]; then
+    drop_database_if_exists "$release_dir" "npatrol_restore"
+    die "ชื่อฐานข้อมูลเดิมสำรอง $old_db ซ้ำกัน กรุณาลองใหม่อีกครั้งในอีก 1 วินาที"
+  fi
+
+  if ! restore_swap_databases "$release_dir" "$version" "$old_db"; then
+    drop_database_if_exists "$release_dir" "npatrol_restore" || true
+    die "กู้คืนไม่สำเร็จ คำสั่งได้สั่งเปิด api เดิมกลับและพยายามกลับชื่อฐานข้อมูลเดิมแล้ว ให้ตรวจ npatrol doctor และ npatrol logs ทันที"
+  fi
+  if ! drop_other_old_databases "$release_dir" "$old_db"; then
+    warn "ลบฐานข้อมูล npatrol_old_* ชุดเก่าหลังกู้คืนไม่สำเร็จ"
+  fi
+  drop_database_if_exists "$release_dir" "npatrol_restore" || true
+  info "กู้คืนสำเร็จ ฐานข้อมูลเดิมถูกเก็บไว้เป็น $old_db (ลบอัตโนมัติเมื่อเกิน 30 วัน) และ api ทำงานแล้ว"
+  if (( ${#ERASED_USER_IDS[@]} > 0 )); then
+    print_restore_review_rounds
+  fi
+}
+
+check_free_space_mb() {
+  local path="$1" min_mb="$2" probe avail
+  probe="$path"
+  while [[ ! -e "$probe" ]]; do
+    local parent
+    parent="$(dirname "$probe")"
+    if [[ "$parent" == "$probe" ]]; then
+      break
+    fi
+    probe="$parent"
+  done
+  avail="$(df -Pk "$probe" | awk 'NR==2 {print $4}')"
+  [[ "$avail" =~ ^[0-9]+$ ]] || return 1
+  (( avail >= min_mb * 1024 ))
+}
+
+check_time_sync() {
+  local synced=""
+  if command -v timedatectl >/dev/null 2>&1; then
+    synced="$(timedatectl show -p NTPSynchronized --value 2>/dev/null || true)"
+  fi
+  if [[ "$synced" == "yes" ]]; then
+    return 0
+  fi
+  if [[ -e /run/systemd/timesync/synchronized ]]; then
+    return 0
+  fi
+  if command -v chronyc >/dev/null 2>&1; then
+    local tracking
+    if ! tracking="$(chronyc tracking 2>/dev/null)"; then
+      tracking=""
+    fi
+    if grep -q 'Leap status *: *Normal' <<< "$tracking"; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+os_release_value() {
+  local key="$1" value=""
+  [[ -r /etc/os-release ]] || return 1
+  value="$(grep -m1 "^${key}=" /etc/os-release | cut -d= -f2- | tr -d '"')"
+  printf '%s' "$value"
+}
+
+answers_get() {
+  local answers_file="$1" key="$2"
+  file_get_value "$answers_file" "$key"
+}
+
+prompt_required() {
+  local label="$1" value
+  printf '%s: \n' "$label" >&2
+  if ! IFS= read -r value; then
+    value=""
+  fi
+  [[ -n "$value" ]] || die "ไม่ได้กรอกค่า: $label"
+  printf '%s' "$value"
+}
+
+prompt_password() {
+  local value
+  printf 'รหัสผ่านผู้ดูแลคนแรก (อย่างน้อย 8 ตัวอักษร ไม่แสดงบนจอ): \n' >&2
+  if ! IFS= read -rs value; then
+    value=""
+  fi
+  [[ -n "$value" ]] || die "ไม่ได้กรอกรหัสผ่านผู้ดูแล"
+  printf '%s' "$value"
+}
+
+prompt_optional() {
+  local label="$1" value
+  printf '%s: \n' "$label" >&2
+  if ! IFS= read -r value; then
+    value=""
+  fi
+  printf '%s' "$value"
+}
+
+read_answers_into_vars() {
+  local answers_file="$1"
+  if [[ -n "$answers_file" ]]; then
+    [[ -f "$answers_file" && -r "$answers_file" ]] || die "ไม่พบไฟล์คำตอบสำหรับติดตั้ง: $answers_file"
+    local answers_mode
+    answers_mode="$(stat -c %a "$answers_file" 2>/dev/null || printf '')"
+    if [[ "$answers_mode" != "600" ]]; then
+      die "ไฟล์คำตอบมีสิทธิ์ ${answers_mode:-ไม่ทราบ} ต้องเป็น 600 เพราะมีรหัสลับ ให้รัน chmod 600 $answers_file แล้วลองใหม่"
+    fi
+    INSTALL_VERSION="$(answers_get "$answers_file" NPATROL_VERSION)"
+    PATROL_HOST="$(answers_get "$answers_file" PATROL_HOST)"
+    ADMIN_HOST="$(answers_get "$answers_file" ADMIN_HOST)"
+    TUNNEL_TOKEN="$(answers_get "$answers_file" TUNNEL_TOKEN)"
+    BACKUP_DIR="$(answers_get "$answers_file" BACKUP_DIR)"
+    HEARTBEAT_PING_URL="$(answers_get "$answers_file" HEARTBEAT_PING_URL)"
+    BACKUP_PING_URL="$(answers_get "$answers_file" BACKUP_PING_URL)"
+    ORG_NAME="$(answers_get "$answers_file" ORG_NAME)"
+    ORG_CODE="$(answers_get "$answers_file" ORG_CODE)"
+    ADMIN_EMPLOYEE_CODE="$(answers_get "$answers_file" ADMIN_EMPLOYEE_CODE)"
+    ADMIN_USERNAME="$(answers_get "$answers_file" ADMIN_USERNAME)"
+    ADMIN_DISPLAY_NAME="$(answers_get "$answers_file" ADMIN_DISPLAY_NAME)"
+    ADMIN_PASSWORD="$(answers_get "$answers_file" ADMIN_PASSWORD)"
+    TEST_HEALTH_URL="$(answers_get "$answers_file" NPATROL_TEST_HEALTH_URL)"
+  else
+    if [[ -z "${INSTALL_VERSION:-}" ]]; then
+      INSTALL_VERSION="$(prompt_required 'เวอร์ชันที่จะติดตั้ง เช่น v0.1.0')"
+    fi
+    PATROL_HOST="$(prompt_required 'ชื่อ host ของแอป รปภ. (เช่น patrol.example.com)')"
+    ADMIN_HOST="$(prompt_required 'ชื่อ host ของเว็บผู้ดูแล (เช่น patrol-admin.example.com)')"
+    TUNNEL_TOKEN="$(prompt_required 'Cloudflare Tunnel token')"
+    BACKUP_DIR="$(prompt_optional "โฟลเดอร์เก็บ backup (กด Enter เพื่อใช้ ${DEFAULT_BACKUP_DIR})")"
+    HEARTBEAT_PING_URL=""
+    BACKUP_PING_URL=""
+    ORG_NAME="$(prompt_required 'ชื่อองค์กร')"
+    ORG_CODE="$(prompt_required 'รหัสองค์กร (ตัวพิมพ์ใหญ่ ตัวเลข _ - 2-32 ตัว)')"
+    ADMIN_EMPLOYEE_CODE="$(prompt_required 'รหัสพนักงานผู้ดูแลคนแรก')"
+    ADMIN_USERNAME="$(prompt_required 'ชื่อผู้ใช้ผู้ดูแลคนแรก')"
+    ADMIN_DISPLAY_NAME="$(prompt_required 'ชื่อที่แสดงของผู้ดูแลคนแรก')"
+    ADMIN_PASSWORD="$(prompt_password)"
+    TEST_HEALTH_URL="${NPATROL_TEST_HEALTH_URL:-}"
+  fi
+  if [[ -z "$BACKUP_DIR" ]]; then
+    BACKUP_DIR="$DEFAULT_BACKUP_DIR"
+  fi
+}
+
+validate_install_answers() {
+  is_valid_version "$INSTALL_VERSION" || die "รูปแบบเวอร์ชันไม่ถูกต้อง (ต้องเช่น v0.1.0): $INSTALL_VERSION"
+  is_valid_hostname "$PATROL_HOST" || die "ชื่อ host ของแอป รปภ. ไม่ถูกต้อง: $PATROL_HOST"
+  is_valid_hostname "$ADMIN_HOST" || die "ชื่อ host ของเว็บผู้ดูแลไม่ถูกต้อง: $ADMIN_HOST"
+  is_safe_plain_value "$TUNNEL_TOKEN" || die "Tunnel token ว่างหรือมีอักขระที่ไม่รองรับ"
+  is_safe_abs_path "$BACKUP_DIR" || die "BACKUP_DIR ต้องเป็นพาธเต็มที่ไม่มีช่องว่างหรือ .. เช่น $DEFAULT_BACKUP_DIR"
+  [[ "$BACKUP_DIR" != "/" ]] || die "BACKUP_DIR ต้องไม่ใช่ /"
+  if [[ -n "${HEARTBEAT_PING_URL:-}" ]]; then
+    is_safe_url "$HEARTBEAT_PING_URL" || die "URL ping ของ heartbeat ไม่ถูกต้อง (ต้องขึ้นต้น http:// หรือ https://)"
+  fi
+  if [[ -n "${BACKUP_PING_URL:-}" ]]; then
+    is_safe_url "$BACKUP_PING_URL" || die "URL ping ของ backup ไม่ถูกต้อง (ต้องขึ้นต้น http:// หรือ https://)"
+  fi
+  [[ -n "$(printf '%s' "$ORG_NAME" | tr -d '[:space:]')" ]] || die "ชื่อองค์กรต้องไม่ว่าง"
+  [[ "$ORG_CODE" =~ ^[A-Z0-9_-]{2,32}$ ]] || die "รหัสองค์กรต้องเป็นตัวพิมพ์ใหญ่ ตัวเลข _ หรือ - ยาว 2-32 ตัว"
+  [[ -n "$ADMIN_EMPLOYEE_CODE" && "${#ADMIN_EMPLOYEE_CODE}" -le 50 ]] || die "รหัสพนักงานผู้ดูแลต้องยาว 1-50 ตัว"
+  [[ -n "$ADMIN_USERNAME" && "${#ADMIN_USERNAME}" -le 50 ]] || die "ชื่อผู้ใช้ผู้ดูแลต้องยาว 1-50 ตัว"
+  [[ -n "$ADMIN_DISPLAY_NAME" && "${#ADMIN_DISPLAY_NAME}" -le 100 ]] || die "ชื่อที่แสดงผู้ดูแลต้องยาว 1-100 ตัว"
+  [[ "${#ADMIN_PASSWORD}" -ge 8 ]] || die "รหัสผ่านผู้ดูแลต้องอย่างน้อย 8 ตัวอักษร"
+  if [[ -n "$TEST_HEALTH_URL" ]] || [[ -n "${NPATROL_TEST_HEALTH_URL:-}" ]]; then
+    local test_url="${TEST_HEALTH_URL:-${NPATROL_TEST_HEALTH_URL:-}}"
+    is_safe_url "$test_url" || die "NPATROL_TEST_HEALTH_URL (สำหรับทดสอบเท่านั้น) ไม่ถูกต้อง"
+  fi
+}
+
+check_install_preconditions() {
+  require_root "$@"
+  local os_id os_ver arch
+  os_id="$(os_release_value ID || true)"
+  os_ver="$(os_release_value VERSION_ID || true)"
+  if [[ "$os_id" != "ubuntu" || "$os_ver" != "24.04" ]]; then
+    die "รองรับเฉพาะ Ubuntu 24.04 เท่านั้น (ตรวจพบ ${os_id:-ไม่ทราบ} ${os_ver:-ไม่ทราบ}) ให้ติดตั้งบน Ubuntu Server 24.04 LTS"
+  fi
+  arch="$(uname -m)"
+  if [[ "$arch" != "x86_64" ]]; then
+    die "รองรับเฉพาะเครื่อง amd64 (x86_64) เท่านั้น (ตรวจพบ $arch)"
+  fi
+  if ! command -v docker >/dev/null 2>&1; then
+    die "ไม่พบ Docker Engine ให้ติดตั้ง Docker Engine และ Docker Compose plugin ก่อน ดูคู่มือติดตั้งหัวข้อ 'ติดตั้ง Docker Engine' แล้วรัน npatrol install ใหม่"
+  fi
+  if ! docker info >/dev/null 2>&1 < /dev/null; then
+    die "Docker Engine ยังไม่ทำงาน ให้เปิด service docker (sudo systemctl enable --now docker) แล้วรัน npatrol install อีกครั้ง"
+  fi
+  if ! docker compose version >/dev/null 2>&1 < /dev/null; then
+    die "ไม่พบ Docker Compose plugin ให้ติดตั้ง docker-compose-plugin ตามคู่มือติดตั้งหัวข้อ 'ติดตั้ง Docker Engine' แล้วรัน npatrol install ใหม่"
+  fi
+  if ! command -v openssl >/dev/null 2>&1; then
+    die "ไม่พบ openssl ซึ่งใช้สร้างรหัสลับ ให้ติดตั้งด้วย sudo apt-get install -y openssl"
+  fi
+  if ! check_free_space_mb / "$MIN_FREE_MB"; then
+    die "พื้นที่ว่างบน / ไม่พอ (ต้องมีอย่างน้อย ${MIN_FREE_MB} MB) ให้ลบไฟล์ที่ไม่จำเป็นแล้วลองใหม่"
+  fi
+  if ! check_time_sync; then
+    die "เวลาเครื่องยังไม่ sync ให้เปิด NTP (sudo timedatectl set-ntp true) แล้วรอซักครู่ก่อนรัน install ใหม่"
+  fi
+}
+
+write_install_env() {
+  local version="$1" patrol_host="$2" admin_host="$3" tunnel_token="$4"
+  local backup_dir="$5" heartbeat_url="$6" backup_url="$7"
+  local pg_password="$8" jwt_secret="$9" test_health_url="${10}"
+  local tmp="$NPATROL_HOME/.env.tmp.$$"
+  umask 077
+  {
+    printf 'NPATROL_VERSION=%s\n' "$version"
+    printf 'PATROL_HOST=%s\n' "$patrol_host"
+    printf 'ADMIN_HOST=%s\n' "$admin_host"
+    printf 'TUNNEL_TOKEN=%s\n' "$tunnel_token"
+    printf 'BACKUP_DIR=%s\n' "$backup_dir"
+    printf 'HEARTBEAT_PING_URL=%s\n' "$heartbeat_url"
+    printf 'BACKUP_PING_URL=%s\n' "$backup_url"
+    printf 'POSTGRES_PASSWORD=%s\n' "$pg_password"
+    printf 'JWT_SECRET=%s\n' "$jwt_secret"
+    if [[ -n "$test_health_url" ]]; then
+      printf 'NPATROL_TEST_HEALTH_URL=%s\n' "$test_health_url"
+    fi
+  } > "$tmp"
+  chmod 600 "$tmp"
+  sync_file "$tmp"
+  mv -f -- "$tmp" "$ENV_FILE"
+}
+
+install_systemd_units() {
+  cat > "$SYSTEMD_DIR/npatrol-backup.service" <<'EOF'
+[Unit]
+Description=npatrol backup
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/opt/npatrol/current/npatrol backup
+TimeoutStartSec=300
+EOF
+  cat > "$SYSTEMD_DIR/npatrol-heartbeat.service" <<'EOF'
+[Unit]
+Description=npatrol heartbeat
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/opt/npatrol/current/npatrol heartbeat
+TimeoutStartSec=30
+EOF
+  cat > "$SYSTEMD_DIR/npatrol-backup.timer" <<'EOF'
+[Unit]
+Description=npatrol backup every 5 minutes
+
+[Timer]
+OnCalendar=*:0/5
+AccuracySec=1s
+Persistent=false
+Unit=npatrol-backup.service
+
+[Install]
+WantedBy=timers.target
+EOF
+  cat > "$SYSTEMD_DIR/npatrol-heartbeat.timer" <<'EOF'
+[Unit]
+Description=npatrol heartbeat every minute
+
+[Timer]
+OnCalendar=*-*-* *:*:00
+AccuracySec=1s
+Persistent=false
+Unit=npatrol-heartbeat.service
+
+[Install]
+WantedBy=timers.target
+EOF
+  chmod 644 "$SYSTEMD_DIR/npatrol-backup.service" "$SYSTEMD_DIR/npatrol-heartbeat.service" \
+    "$SYSTEMD_DIR/npatrol-backup.timer" "$SYSTEMD_DIR/npatrol-heartbeat.timer"
+  systemctl daemon-reload
+  systemctl enable npatrol-backup.timer npatrol-heartbeat.timer >/dev/null
+  systemctl restart npatrol-backup.timer npatrol-heartbeat.timer
+}
+
+path_is_symlink() {
+  [[ -L "$1" ]]
+}
+
+path_exists() {
+  [[ -e "$1" ]]
+}
+
+read_link_target() {
+  readlink "$1"
+}
+
+create_symlink() {
+  ln -s "$1" "$2"
+}
+
+ensure_cli_link_creatable() {
+  local link="$CLI_LINK" target="$CLI_TARGET" current=""
+  if path_is_symlink "$link"; then
+    current="$(read_link_target "$link")"
+    if [[ "$current" == "$target" ]]; then
+      return 0
+    fi
+    die "พบ symlink $link อยู่แล้วแต่ชี้ไป $current ไม่ใช่ $target หยุดเพื่อไม่ให้ทับของเดิม ให้ย้ายหรือลบ symlink นั้นเองแล้วรัน install ใหม่"
+  fi
+  if path_exists "$link"; then
+    die "พบไฟล์ $link อยู่แล้วและไม่ใช่ symlink ของ npatrol หยุดเพื่อไม่ให้ทับของเดิม ให้ย้ายหรือลบไฟล์นั้นเองแล้วรัน install ใหม่"
+  fi
+  return 0
+}
+
+install_cli_symlink() {
+  local link="$CLI_LINK" target="$CLI_TARGET" current="" dir
+  ensure_cli_link_creatable
+  if path_is_symlink "$link"; then
+    current="$(read_link_target "$link")"
+    if [[ "$current" == "$target" ]]; then
+      info "คำสั่ง npatrol ที่ $link ชี้ไป $target แล้ว"
+      return 0
+    fi
+  fi
+  dir="$(dirname "$link")"
+  if [[ ! -d "$dir" ]]; then
+    if ! mkdir -p "$dir"; then
+      die "สร้างโฟลเดอร์ $dir สำหรับคำสั่ง npatrol ไม่สำเร็จ"
+    fi
+  fi
+  if ! create_symlink "$target" "$link"; then
+    die "สร้าง symlink $link -> $target ไม่สำเร็จ ตรวจสิทธิ์ของ $dir"
+  fi
+  info "สร้างคำสั่ง npatrol ที่ $link -> $target แล้ว"
+}
+
+cmd_install() {
+  local version_arg="" release_arg="" sha_arg="" answers_file="${NPATROL_INSTALL_ANSWERS:-}"
+  INSTALL_VERSION=""
+  local arg
+  while [[ $# -gt 0 ]]; do
+    arg="$1"
+    case "$arg" in
+      --version)
+        [[ $# -ge 2 ]] || die "ต้องระบุค่าให้ --version"
+        version_arg="$2"
+        shift 2
+        ;;
+      --release)
+        [[ $# -ge 2 ]] || die "ต้องระบุไฟล์ให้ --release"
+        release_arg="$2"
+        shift 2
+        ;;
+      --sha256)
+        [[ $# -ge 2 ]] || die "ต้องระบุไฟล์ให้ --sha256"
+        sha_arg="$2"
+        shift 2
+        ;;
+      --answers)
+        [[ $# -ge 2 ]] || die "ต้องระบุไฟล์ให้ --answers"
+        answers_file="$2"
+        shift 2
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      -*)
+        die "ไม่รู้จักตัวเลือก: $arg"
+        ;;
+      *)
+        if [[ -n "$version_arg" ]]; then
+          die "ระบุเวอร์ชันได้ครั้งเดียว: $arg"
+        fi
+        version_arg="$arg"
+        shift
+        ;;
+    esac
+  done
+
+  check_install_preconditions install
+  ensure_cli_link_creatable
+  read_answers_into_vars "$answers_file"
+  if [[ -n "$version_arg" ]]; then
+    INSTALL_VERSION="$version_arg"
+  fi
+  validate_install_answers
+
+  local source_dir="" tar_path="" local_tar=""
+  make_workdir
+  if [[ -n "$release_arg" ]]; then
+    [[ -f "$release_arg" && -r "$release_arg" ]] || die "ไม่พบไฟล์ release: $release_arg"
+    local_tar="$release_arg"
+    local sha_file="${sha_arg:-${local_tar}.sha256}"
+    if [[ ! -f "$sha_file" ]]; then
+      die "ไม่พบไฟล์ SHA-256 ของ release: $sha_file (ดาวน์โหลดคู่กับ tar.gz จาก release)"
+    fi
+    if [[ -z "$version_arg" && -z "$INSTALL_VERSION" ]]; then
+      local base_name
+      base_name="$(basename "$local_tar")"
+      if [[ "$base_name" =~ ^npatrol-(v[0-9A-Za-z.-]+)\.tar\.gz$ ]]; then
+        INSTALL_VERSION="${BASH_REMATCH[1]}"
+      fi
+    fi
+    is_valid_version "$INSTALL_VERSION" || die "ไม่พบหรือรูปแบบเวอร์ชันไม่ถูกต้อง (ระบุด้วย --version หรือไฟล์ชื่อ npatrol-vX.Y.Z.tar.gz)"
+    if ! verify_sha256_file "$local_tar" "$sha_file"; then
+      die "ตรวจ SHA-256 ของ release ไม่ผ่าน หยุดก่อนแตะระบบเดิม"
+    fi
+    tar_path="$local_tar"
+    if ! extract_release_tarball "$tar_path" "$WORKDIR/extract"; then
+      die "ไฟล์ release ไม่ผ่านการตรวจ หยุดก่อนแตะระบบเดิม"
+    fi
+    source_dir="$WORKDIR/extract"
+  else
+    local script_dir
+    script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    if [[ -f "$script_dir/MANIFEST" && -f "$script_dir/docker-compose.yml" && -f "$script_dir/npatrol" ]]; then
+      if ! verify_release_dir "$script_dir"; then
+        die "ชุดไฟล์ที่รัน npatrol อยู่ไม่ครบหรือไม่ตรง MANIFEST"
+      fi
+      source_dir="$script_dir"
+    else
+      local dl_dir
+      dl_dir="$WORKDIR/download"
+      mkdir -p "$dl_dir"
+      chmod 700 "$dl_dir"
+      tar_path="$(download_release "$INSTALL_VERSION" "$dl_dir")"
+      if ! extract_release_tarball "$tar_path" "$WORKDIR/extract"; then
+        die "ไฟล์ release ไม่ผ่านการตรวจ หยุดก่อนแตะระบบเดิม"
+      fi
+      source_dir="$WORKDIR/extract"
+    fi
+  fi
+
+  if [[ -e "$NPATROL_HOME" ]]; then
+    if [[ ! -d "$NPATROL_HOME" ]]; then
+      die "$NPATROL_HOME มีอยู่แต่ไม่ใช่โฟลเดอร์ ให้ย้ายออกก่อน"
+    fi
+  fi
+  if [[ ! -f "$ENV_FILE" ]]; then
+    local root_dev backup_dev probe
+    root_dev="$(stat -c %d /)"
+    probe="$BACKUP_DIR"
+    while [[ ! -e "$probe" ]]; do
+      local parent
+      parent="$(dirname "$probe")"
+      if [[ "$parent" == "$probe" ]]; then
+        break
+      fi
+      probe="$parent"
+    done
+    backup_dev="$(stat -c %d "$probe")"
+    if [[ "$root_dev" == "$backup_dev" ]]; then
+      warn_backup_same_disk "$BACKUP_DIR"
+    fi
+  fi
+  mkdir -p "$NPATROL_HOME"
+  chmod 755 "$NPATROL_HOME"
+  acquire_lock "$NORMAL_LOCK_TIMEOUT"
+
+  local existing_env=0
+  RESCUED_BACKUP_PATH=""
+  RESCUED_BACKUP_ORIGINAL_TIME=""
+  if [[ -f "$ENV_FILE" ]]; then
+    existing_env=1
+    local existing_version
+    existing_version="$(env_get NPATROL_VERSION)"
+    if ! is_valid_version "$existing_version"; then
+      die "ไฟล์ .env เดิมไม่มี NPATROL_VERSION ที่ถูกต้อง ให้ตรวจ $ENV_FILE"
+    fi
+    if [[ "$existing_version" != "$INSTALL_VERSION" ]]; then
+      die "ระบบนี้ติดตั้งเวอร์ชัน $existing_version อยู่แล้ว ถ้าต้องการเปลี่ยนเวอร์ชันให้ใช้ npatrol update $INSTALL_VERSION (ไม่เขียนทับ .env)"
+    fi
+    chmod 600 "$ENV_FILE"
+    PATROL_HOST="$(env_get PATROL_HOST)"
+    ADMIN_HOST="$(env_get ADMIN_HOST)"
+    BACKUP_DIR="$(env_get BACKUP_DIR)"
+    HEARTBEAT_PING_URL="$(env_get HEARTBEAT_PING_URL)"
+    BACKUP_PING_URL="$(env_get BACKUP_PING_URL)"
+    TEST_HEALTH_URL="$(env_get NPATROL_TEST_HEALTH_URL)"
+    local existing_backup
+    existing_backup="$BACKUP_DIR"
+    is_safe_abs_path "$existing_backup" || die "ค่า BACKUP_DIR ใน .env ไม่ถูกต้อง: $existing_backup"
+    is_valid_hostname "$PATROL_HOST" || die "ค่า PATROL_HOST ใน .env ไม่ถูกต้อง"
+    is_valid_hostname "$ADMIN_HOST" || die "ค่า ADMIN_HOST ใน .env ไม่ถูกต้อง"
+  fi
+
+  umask 077
+  mkdir -p "$BACKUP_DIR/recent" "$BACKUP_DIR/daily" "$BACKUP_DIR/manual"
+  chmod 700 "$BACKUP_DIR" "$BACKUP_DIR/recent" "$BACKUP_DIR/daily" "$BACKUP_DIR/manual"
+  if [[ ! -f "$BACKUP_DIR/.npatrol-backup" ]]; then
+    : > "$BACKUP_DIR/.npatrol-backup"
+  fi
+  chmod 600 "$BACKUP_DIR/.npatrol-backup"
+
+  if [[ "$existing_env" -eq 0 ]]; then
+    local pg_password jwt_secret
+    pg_password="$(openssl rand -hex 24)"
+    jwt_secret="$(openssl rand -hex 32)"
+    write_install_env "$INSTALL_VERSION" "$PATROL_HOST" "$ADMIN_HOST" "$TUNNEL_TOKEN" \
+      "$BACKUP_DIR" "$HEARTBEAT_PING_URL" "$BACKUP_PING_URL" "$pg_password" "$jwt_secret" "$TEST_HEALTH_URL"
+    unset pg_password jwt_secret
+  fi
+
+  install_release_dir "$source_dir" "$INSTALL_VERSION"
+  set_current_link "$INSTALL_VERSION"
+  install_cli_symlink
+  local release_dir ready_deadline ready_remaining
+  release_dir="$RELEASES_DIR/$INSTALL_VERSION"
+  ready_deadline=$((SECONDS + 180))
+  if ! run_compose "$release_dir" up -d; then
+    die "เริ่ม service ไม่สำเร็จ ให้ตรวจ docker compose ps และ log ด้วย npatrol status / npatrol logs"
+  fi
+  ready_remaining=$((ready_deadline - SECONDS))
+  if (( ready_remaining < 0 )); then
+    ready_remaining=0
+  fi
+  if ! wait_health_version "$release_dir" "$INSTALL_VERSION" "$ready_remaining"; then
+    warn "รอ api เวอร์ชัน $INSTALL_VERSION ครบ 180 วินาทีแล้วแต่ยังไม่พร้อม จะให้ doctor รายงานสถานะจริง"
+    if ! run_doctor_internal install; then
+      die "ติดตั้งไม่ผ่านเพราะ api ยังไม่พร้อม (doctor รายงานข้างต้น)"
+    fi
+    die "ติดตั้งไม่ผ่าน: api ยังไม่พร้อมหรือเวอร์ชันไม่ตรงกับ $INSTALL_VERSION หลังรอครบ 180 วินาที"
+  fi
+
+  if [[ "$existing_env" -eq 0 || ! -f "$ORG_ADMIN_MARKER" ]]; then
+    local rescue_rc=0
+    rescue_latest_valid_recent "$release_dir" "$BACKUP_DIR" || rescue_rc=$?
+    if [[ "$rescue_rc" -eq 1 ]]; then
+      die "คัดลอกไฟล์สำรองล่าสุดจาก recent ไป manual ไม่สำเร็จ หยุดก่อนเริ่มสำรองและก่อนลบไฟล์ใด ให้ตรวจสิทธิ์หรือพื้นที่ BACKUP_DIR แล้วรัน npatrol install ซ้ำ"
+    fi
+    if [[ "$rescue_rc" -eq 2 ]]; then
+      die "ไม่พบไฟล์ใน recent ที่ตรวจ pg_restore --list ผ่าน หยุดก่อนเริ่มสำรองและ timer ให้ตรวจไฟล์ใน BACKUP_DIR/recent หรือใช้ไฟล์ใน manual ที่ตรวจแล้ว"
+    fi
+    if [[ -n "$RESCUED_BACKUP_PATH" ]]; then
+      info "ไฟล์สำรองล่าสุดจาก recent เก็บไว้ใน manual แล้ว: $RESCUED_BACKUP_PATH"
+      if [[ -n "$RESCUED_BACKUP_ORIGINAL_TIME" ]]; then
+        info "เวลาของข้อมูลเดิม: $RESCUED_BACKUP_ORIGINAL_TIME"
+      fi
+      info "กู้คืนฐานข้อมูลเดิมได้ด้วย: sudo npatrol restore $RESCUED_BACKUP_PATH"
+    fi
+  fi
+
+  if [[ ! -f "$ORG_ADMIN_MARKER" ]]; then
+    local admin_rc=0
+    printf '%s\n' "$ADMIN_PASSWORD" | run_compose_stdin "$release_dir" exec -T api \
+      node dist/scripts/create-org-admin.js \
+      --org-name "$ORG_NAME" \
+      --org-code "$ORG_CODE" \
+      --employee-code "$ADMIN_EMPLOYEE_CODE" \
+      --username "$ADMIN_USERNAME" \
+      --display-name "$ADMIN_DISPLAY_NAME" || admin_rc=$?
+    if [[ "$admin_rc" -ne 0 && "$admin_rc" -ne 3 ]]; then
+      die "สร้างองค์กรและผู้ดูแลคนแรกไม่สำเร็จ (exit $admin_rc) ให้ตรวจค่าที่กรอกแล้วรัน npatrol install ซ้ำ"
+    fi
+    umask 077
+    printf 'done\n' > "$ORG_ADMIN_MARKER"
+    chmod 600 "$ORG_ADMIN_MARKER"
+  fi
+
+  install_systemd_units
+  if ! backup_impl scheduled; then
+    die "สำรองข้อมูลครั้งแรกไม่สำเร็จ ให้ตรวจ BACKUP_DIR และไฟล์หมาย .npatrol-backup แล้วลองใหม่"
+  fi
+  ready_remaining=$((ready_deadline - SECONDS))
+  if (( ready_remaining < 0 )); then
+    ready_remaining=0
+  fi
+  if (( ready_remaining > 0 )); then
+    if ! wait_version_ready external "$release_dir" "$INSTALL_VERSION" "$ready_remaining"; then
+      warn "รอ service ทุกตัวและ health ภายนอกครบ 180 วินาทีแล้วยังไม่พร้อม จะให้ doctor รายงานสถานะจริง"
+    fi
+  else
+    info "ใช้เวลารอ service และ health ครบ 180 วินาทีแล้ว จะให้ doctor ตรวจสถานะจริงทันที"
+  fi
+  if ! run_doctor_internal install; then
+    die "ตรวจระบบหลังติดตั้งไม่ผ่าน (doctor) ให้ทำตามข้อที่แสดงข้างต้นแล้วรัน npatrol doctor อีกครั้ง"
+  fi
+  unset ADMIN_PASSWORD
+  info "ติดตั้ง npatrol เวอร์ชัน $INSTALL_VERSION สำเร็จ"
+}
+
+cmd_backup() {
+  require_root backup
+  require_installed
+  if [[ $# -gt 0 ]]; then
+    die "คำสั่ง backup ไม่รับ argument: npatrol backup"
+  fi
+  BACKUP_DEADLINE=$((SECONDS + BACKUP_TIMEOUT))
+  exec 9>"$LOCK_FILE"
+  chmod 600 "$LOCK_FILE"
+  if ! flock -w "$BACKUP_LOCK_TIMEOUT" 9; then
+    ping_backup_result 0
+    die "มีคำสั่ง npatrol อื่นทำงานอยู่เกินเวลารอ backup จึงหยุด และแจ้งล้มเหลวถ้าตั้ง URL ping ไว้"
+  fi
+  reconcile_version_state
+  if ! backup_impl scheduled; then
+    exit 1
+  fi
+}
+
+cmd_heartbeat() {
+  require_root heartbeat
+  require_installed
+  if [[ $# -gt 0 ]]; then
+    die "คำสั่ง heartbeat ไม่รับ argument: npatrol heartbeat"
+  fi
+  local patrol_host test_base base_url host_header ping_url code
+  patrol_host="$(env_require PATROL_HOST)"
+  ping_url="$(env_get HEARTBEAT_PING_URL)"
+  test_base="$(get_test_health_base)"
+  if [[ -n "$test_base" ]]; then
+    base_url="$test_base"
+    host_header="$patrol_host"
+  else
+    base_url="https://$patrol_host"
+    host_header=""
+  fi
+  code=""
+  if ! code="$(curl_health_code "$base_url" "$host_header")"; then
+    code="000"
+  fi
+  if [[ "$code" != "200" ]]; then
+    if [[ -n "$ping_url" ]]; then
+      printf 'ตรวจ health ผ่าน https://%s/api/v1/health ไม่ผ่าน (ได้ HTTP %s) จะไม่ส่ง ping และปล่อยให้บริการแจ้งเตือนทำงาน ให้ตรวจ npatrol status และ npatrol logs\n' "$patrol_host" "$code" >&2
+    else
+      printf 'ตรวจ health ผ่าน https://%s/api/v1/health ไม่ผ่าน (ได้ HTTP %s) ให้ตรวจ npatrol status และ npatrol logs\n' "$patrol_host" "$code" >&2
+    fi
+    exit 1
+  fi
+  if [[ -z "$ping_url" ]]; then
+    info "ตรวจ health ผ่าน (ยังไม่ได้ตั้งบริการแจ้งเตือน)"
+    return 0
+  fi
+  if ! curl_ping_url "$ping_url"; then
+    printf 'ส่ง ping heartbeat ไม่สำเร็จ ตรวจอินเทอร์เน็ตหรือ URL ping ใน .env\n' >&2
+    exit 1
+  fi
+  info "ตรวจ health ผ่านและส่ง ping heartbeat แล้ว"
+}
+
+doctor_print() {
+  local ok="$1" label="$2" fix="${3:-}"
+  if [[ "$ok" -eq 1 ]]; then
+    printf '[ผ่าน] %s\n' "$label"
+  else
+    printf '[ไม่ผ่าน] %s\n' "$label"
+    if [[ -n "$fix" ]]; then
+      printf '        วิธีแก้: %s\n' "$fix"
+    fi
+  fi
+}
+
+doctor_check_services() {
+  local release_dir="$1" svc state done_flag=1 services
+  if ! services="$(list_release_services "$release_dir")"; then
+    doctor_print 0 "service ทุกตัวทำงาน" "ตรวจ Docker และรัน npatrol logs เพื่อดูสาเหตุ"
+    return 1
+  fi
+  while IFS= read -r svc; do
+    svc="${svc%$'\r'}"
+    [[ -n "$svc" ]] || continue
+    state="$(service_state_summary "$release_dir" "$svc")"
+    case "$state" in
+      ready)
+        doctor_print 1 "service $svc ทำงาน"
+        ;;
+      missing)
+        doctor_print 0 "service $svc ทำงาน" "ไม่พบ container ของ $svc รัน sudo docker compose ... up -d $svc หรือตรวจ npatrol logs"
+        done_flag=0
+        ;;
+      unhealthy:*)
+        doctor_print 0 "service $svc สุขภาพปกติ" "health ของ $svc เป็น ${state#unhealthy:} ตรวจ npatrol logs"
+        done_flag=0
+        ;;
+      *)
+        doctor_print 0 "service $svc ทำงาน" "service ไม่ได้กำลังทำงาน (สถานะ $state) ตรวจ npatrol logs"
+        done_flag=0
+        ;;
+    esac
+  done <<< "$services"
+  [[ "$done_flag" -eq 1 ]]
+}
+
+doctor_check_internal_health() {
+  local release_dir="$1"
+  if run_compose "$release_dir" exec -T api node -e \
+    'fetch("http://127.0.0.1:8787/api/v1/health").then(async (r) => { if (!r.ok) process.exit(1); const j = await r.json(); process.exit(j.status === "ok" ? 0 : 1); }).catch(() => process.exit(1));' >/dev/null 2>&1; then
+    doctor_print 1 "health ภายในเครื่อง"
+    return 0
+  fi
+  doctor_print 0 "health ภายในเครื่อง" "api ติดต่อฐานข้อมูลไม่ได้หรือไม่ทำงาน ตรวจ npatrol logs"
+  return 1
+}
+
+doctor_check_external_health() {
+  local patrol_host test_base base_url host_header code
+  patrol_host="$(env_get PATROL_HOST)"
+  if ! is_valid_hostname "$patrol_host"; then
+    doctor_print 0 "health ผ่าน HTTPS/Cloudflare" "ค่า PATROL_HOST ใน .env ไม่ถูกต้อง"
+    return 1
+  fi
+  test_base="$(get_test_health_base)"
+  if [[ -n "$test_base" ]]; then
+    base_url="$test_base"
+    host_header="$patrol_host"
+  else
+    base_url="https://$patrol_host"
+    host_header=""
+  fi
+  code=""
+  if ! code="$(curl_health_code "$base_url" "$host_header")"; then
+    code="000"
+  fi
+  if [[ "$code" == "200" ]]; then
+    if [[ -n "$test_base" ]]; then
+      doctor_print 1 "health ผ่าน URL ทดสอบ (ข้าม HTTPS ผ่าน Cloudflare)"
+    else
+      doctor_print 1 "health ผ่าน HTTPS/Cloudflare"
+    fi
+    return 0
+  fi
+  doctor_print 0 "health ผ่าน HTTPS/Cloudflare" "ได้ HTTP $code ตรวจ DNS/tunnel/Cloudflare หรือรัน npatrol logs"
+  return 1
+}
+
+doctor_check_version() {
+  local release_dir="$1" env_ver current_ver
+  env_ver="$(env_get NPATROL_VERSION)"
+  current_ver="$(current_version || true)"
+  if ! is_valid_version "$env_ver" || [[ "$env_ver" != "$current_ver" ]]; then
+    doctor_print 0 "เวอร์ชันใน .env ตรงกับ current" "NPATROL_VERSION=$env_ver แต่ current=${current_ver:-ไม่มี} ให้รัน npatrol rollback หรือ npatrol update เพื่อให้ตรงกัน"
+    return 1
+  fi
+  if ! run_compose "$release_dir" exec -T api node -e \
+    'fetch("http://127.0.0.1:8787/api/v1/health").then(async (r) => { if (!r.ok) process.exit(1); const j = await r.json(); process.exit(j.status === "ok" && j.version === process.argv[1] ? 0 : 1); }).catch(() => process.exit(1));' \
+    "$env_ver" >/dev/null 2>&1; then
+    doctor_print 0 "เวอร์ชันที่ api ทำงาน" "api ไม่ได้รายงานเวอร์ชัน $env_ver ให้ตรวจ npatrol logs"
+    return 1
+  fi
+  doctor_print 1 "เวอร์ชัน $env_ver ตรงกับ current และ api"
+  return 0
+}
+
+doctor_check_backup_age() {
+  local backup_dir entry base newest="" newest_mtime=0 mtime now age
+  backup_dir="$(env_get BACKUP_DIR)"
+  if [[ -z "$backup_dir" || ! -d "$backup_dir/recent" ]]; then
+    doctor_print 0 "อายุ backup ล่าสุดไม่เกิน 10 นาที" "ไม่พบโฟลเดอร์ backup/recent ตรวจ BACKUP_DIR และรัน npatrol backup"
+    return 1
+  fi
+  for entry in "$backup_dir/recent"/*; do
+    [[ -f "$entry" && ! -L "$entry" ]] || continue
+    base="${entry##*/}"
+    if [[ ! "$base" =~ ^npatrol-recent-[0-9]{8}-[0-9]{6}\.dump$ ]]; then
+      continue
+    fi
+    mtime="$(stat -c %Y "$entry" 2>/dev/null || printf '0')"
+    if (( mtime > newest_mtime )); then
+      newest_mtime="$mtime"
+      newest="$base"
+    fi
+  done
+  if [[ -z "$newest" ]]; then
+    doctor_print 0 "อายุ backup ล่าสุดไม่เกิน 10 นาที" "ยังไม่มีไฟล์ backup ใน recent ให้รัน npatrol backup และตรวจ timer"
+    return 1
+  fi
+  now="$(date +%s)"
+  age=$((now - newest_mtime))
+  if (( age < 0 )); then
+    age=$((-age))
+  fi
+  if (( age <= 600 )); then
+    doctor_print 1 "อายุ backup ล่าสุดไม่เกิน 10 นาที (${age} วินาที)"
+    return 0
+  fi
+  doctor_print 0 "อายุ backup ล่าสุดไม่เกิน 10 นาที" "ไฟล์ล่าสุดเก่า ${age} วินาที ตรวจ timer npatrol-backup.timer และ log ของ npatrol-backup.service"
+  return 1
+}
+
+doctor_check_backup_disk() {
+  local backup_dir root_dev backup_dev
+  backup_dir="$(env_get BACKUP_DIR)"
+  if [[ -z "$backup_dir" || ! -d "$backup_dir" ]]; then
+    doctor_print 0 "มีโฟลเดอร์สำรอง BACKUP_DIR" "ตรวจ .env และที่เก็บสำรอง"
+    return 1
+  fi
+  root_dev="$(stat -c %d /)"
+  backup_dev="$(stat -c %d "$backup_dir")"
+  if [[ "$root_dev" != "$backup_dev" ]]; then
+    doctor_print 1 "BACKUP_DIR อยู่คนละดิสก์กับ /"
+    return 0
+  fi
+  warn_backup_same_disk "$backup_dir"
+  DOCTOR_WARNED=1
+  return 0
+}
+
+doctor_check_free_space() {
+  local backup_dir ok=1
+  if ! check_free_space_mb / "$MIN_FREE_MB"; then
+    doctor_print 0 "พื้นที่ว่างบน /" "เหลือน้อยกว่า ${MIN_FREE_MB} MB ให้ลบไฟล์ที่ไม่จำเป็น"
+    ok=0
+  else
+    doctor_print 1 "พื้นที่ว่างบน /"
+  fi
+  backup_dir="$(env_get BACKUP_DIR)"
+  if [[ -n "$backup_dir" && -d "$backup_dir" ]]; then
+    if ! check_free_space_mb "$backup_dir" "$MIN_FREE_MB"; then
+      doctor_print 0 "พื้นที่ว่างบน BACKUP_DIR" "เหลือน้อยกว่า ${MIN_FREE_MB} MB ให้ลบไฟล์เก่าหรือขยายที่เก็บ"
+      ok=0
+    else
+      doctor_print 1 "พื้นที่ว่างบน BACKUP_DIR"
+    fi
+  fi
+  [[ "$ok" -eq 1 ]]
+}
+
+doctor_check_time_sync() {
+  if check_time_sync; then
+    doctor_print 1 "เวลาเครื่อง sync แล้ว"
+    return 0
+  fi
+  doctor_print 0 "เวลาเครื่อง sync แล้ว" "เปิด NTP ด้วย sudo timedatectl set-ntp true แล้วรอซักครู่"
+  return 1
+}
+
+doctor_check_timers() {
+  local unit ok=1
+  for unit in npatrol-backup.timer npatrol-heartbeat.timer; do
+    if ! systemctl is-enabled --quiet "$unit" 2>/dev/null; then
+      doctor_print 0 "timer $unit เปิดใช้งาน" "รัน sudo systemctl enable --now $unit"
+      ok=0
+    elif ! systemctl is-active --quiet "$unit" 2>/dev/null; then
+      doctor_print 0 "timer $unit ทำงาน" "รัน sudo systemctl start $unit แล้วตรวจ sudo systemctl status $unit"
+      ok=0
+    else
+      doctor_print 1 "timer $unit ทำงาน"
+    fi
+  done
+  [[ "$ok" -eq 1 ]]
+}
+
+doctor_check_sleep() {
+  local idle active_target cfg line value
+  for active_target in suspend.target hibernate.target hybrid-sleep.target; do
+    if systemctl is-active --quiet "$active_target" 2>/dev/null; then
+      doctor_print 0 "เครื่องไม่ตั้งให้ sleep" "พบ $active_target กำลังทำงาน ให้ปิดการ sleep ของเครื่อง"
+      return 1
+    fi
+  done
+  for cfg in /etc/systemd/logind.conf /etc/systemd/logind.conf.d/*.conf; do
+    [[ -f "$cfg" ]] || continue
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      line="${line%$'\r'}"
+      if [[ "$line" =~ ^[[:space:]]*IdleAction=([^[:space:]]+) ]]; then
+        value="${BASH_REMATCH[1]}"
+        if [[ "$value" != "ignore" ]]; then
+          doctor_print 0 "เครื่องไม่ตั้งให้ sleep" "พบ IdleAction=$value ใน $cfg ให้ตั้ง IdleAction=ignore แล้วรัน sudo systemctl restart systemd-logind"
+          return 1
+        fi
+      fi
+    done < "$cfg"
+  done
+  if command -v busctl >/dev/null 2>&1; then
+    if idle="$(busctl get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager IdleAction 2>/dev/null)"; then
+      if [[ "$idle" != *ignore* ]]; then
+        doctor_print 0 "เครื่องไม่ตั้งให้ sleep" "พบ IdleAction=$idle ให้ตั้ง IdleAction=ignore ใน /etc/systemd/logind.conf แล้วรัน sudo systemctl restart systemd-logind"
+        return 1
+      fi
+    fi
+  fi
+  doctor_print 1 "เครื่องไม่ตั้งให้ sleep"
+  return 0
+}
+
+run_doctor_internal() {
+  local mode="${1:-}"
+  require_root doctor
+  require_installed
+  local release_dir
+  release_dir="$(current_release_dir)" || die "ไม่พบ current release"
+  local overall=0 heartbeat_ping_url backup_ping_url
+  DOCTOR_WARNED=0
+  heartbeat_ping_url="$(env_get HEARTBEAT_PING_URL)"
+  backup_ping_url="$(env_get BACKUP_PING_URL)"
+  if [[ -z "$heartbeat_ping_url" || -z "$backup_ping_url" ]]; then
+    info '[ข้อมูล] ยังไม่ได้ตั้งบริการแจ้งเตือน ระบบจะไม่ส่งข้อความเมื่อหยุดทำงานหรือสำรองไม่สำเร็จ ให้รัน sudo npatrol doctor เป็นประจำ'
+  fi
+  doctor_check_services "$release_dir" || overall=1
+  doctor_check_internal_health "$release_dir" || overall=1
+  doctor_check_external_health || overall=1
+  doctor_check_version "$release_dir" || overall=1
+  doctor_check_backup_age || overall=1
+  doctor_check_backup_disk || overall=1
+  doctor_check_free_space || overall=1
+  doctor_check_time_sync || overall=1
+  doctor_check_timers || overall=1
+  doctor_check_sleep || overall=1
+  if [[ "$overall" -ne 0 ]]; then
+    if [[ "$mode" == "install" ]]; then
+      return 1
+    fi
+    exit 1
+  fi
+  if [[ "$DOCTOR_WARNED" -eq 1 ]]; then
+    info "ตรวจระบบผ่าน มีคำเตือนเรื่องที่เก็บข้อมูลสำรอง (ดูข้างต้น)"
+    return 0
+  fi
+  info "ตรวจระบบผ่านทุกข้อ"
+  return 0
+}
+
+cmd_doctor() {
+  require_root "$@"
+  run_doctor_internal
+}
+
+cmd_reset_admin_password() {
+  require_root "$@"
+  require_installed
+  local org_code="" username="" new_password="${NPATROL_RESET_PASSWORD:-}"
+  local arg
+  while [[ $# -gt 0 ]]; do
+    arg="$1"
+    case "$arg" in
+      --org-code)
+        [[ $# -ge 2 ]] || die "ต้องระบุค่าให้ --org-code"
+        org_code="$2"
+        shift 2
+        ;;
+      --username)
+        [[ $# -ge 2 ]] || die "ต้องระบุค่าให้ --username"
+        username="$2"
+        shift 2
+        ;;
+      -h|--help)
+        info "วิธีใช้: npatrol reset-admin-password --org-code <รหัส> --username <ชื่อผู้ใช้> (รหัสผ่านใหม่อ่านจาก stdin)"
+        exit 0
+        ;;
+      *)
+        die "ไม่รู้จัก argument: $arg"
+        ;;
+    esac
+  done
+  if [[ -z "$org_code" ]]; then
+    org_code="$(prompt_required 'รหัสองค์กร')"
+  fi
+  if [[ -z "$username" ]]; then
+    username="$(prompt_required 'ชื่อผู้ใช้ผู้ดูแล')"
+  fi
+  if [[ -z "${new_password}" ]]; then
+    if [[ -t 0 ]]; then
+      printf 'รหัสผ่านใหม่ (อย่างน้อย 8 ตัวอักษร ไม่แสดงบนจอ): \n' >&2
+      if ! IFS= read -rs new_password; then
+        new_password=""
+      fi
+    else
+      if ! IFS= read -r new_password; then
+        new_password=""
+      fi
+    fi
+  fi
+  new_password="${new_password%$'\r'}"
+  [[ "${#new_password}" -ge 8 ]] || die "รหัสผ่านใหม่ต้องอย่างน้อย 8 ตัวอักษร"
+  acquire_lock "$NORMAL_LOCK_TIMEOUT"
+  reconcile_version_state
+  local release_dir
+  release_dir="$(current_release_dir)" || die "ไม่พบ current release"
+  local rc=0
+  printf '%s\n' "$new_password" | run_compose_stdin "$release_dir" exec -T api \
+    node dist/scripts/reset-admin-password.js --org-code "$org_code" --username "$username" || rc=$?
+  unset new_password
+  if [[ "$rc" -ne 0 ]]; then
+    die "ตั้งรหัสผ่านผู้ดูแลใหม่ไม่สำเร็จ (exit $rc) ให้ตรวจรหัสองค์กรและชื่อผู้ใช้"
+  fi
+  info "ตั้งรหัสผ่านผู้ดูแลใหม่แล้ว ผู้ใช้เดิมจะถูกบังคับให้เข้าสู่ระบบใหม่"
+}
+
+cmd_erase_user() {
+  require_root "$@"
+  require_installed
+  local org_code="" employee_code=""
+  local arg
+  while [[ $# -gt 0 ]]; do
+    arg="$1"
+    case "$arg" in
+      --org-code)
+        [[ $# -ge 2 ]] || die "ต้องระบุค่าให้ --org-code"
+        org_code="$2"
+        shift 2
+        ;;
+      --employee-code)
+        [[ $# -ge 2 ]] || die "ต้องระบุค่าให้ --employee-code"
+        employee_code="$2"
+        shift 2
+        ;;
+      -h|--help)
+        info "วิธีใช้: npatrol erase-user [--org-code <รหัส>] [--employee-code <รหัส>]"
+        exit 0
+        ;;
+      *)
+        die "ไม่รู้จัก argument: $arg"
+        ;;
+    esac
+  done
+  if [[ -z "$org_code" ]]; then
+    org_code="$(prompt_required 'รหัสองค์กร')"
+  fi
+  if [[ -z "$employee_code" ]]; then
+    employee_code="$(prompt_required 'รหัสพนักงานที่จะลบข้อมูล')"
+  fi
+  acquire_lock "$NORMAL_LOCK_TIMEOUT"
+  reconcile_version_state
+  local release_dir backup_dir erased_file
+  release_dir="$(current_release_dir)" || die "ไม่พบ current release"
+  backup_dir="$(env_get BACKUP_DIR)"
+  if [[ -z "$backup_dir" || ! -d "$backup_dir" || ! -f "$backup_dir/.npatrol-backup" ]]; then
+    die "ไม่พบไฟล์หมาย ${backup_dir:-BACKUP_DIR}/.npatrol-backup แปลว่าโฟลเดอร์สำรองถูกย้ายหรือลบ หรือที่เก็บสำรองภายนอกหลุด ให้ต่อที่เก็บสำรองก่อนแล้วลองใหม่ หยุดก่อนลบข้อมูล"
+  fi
+  erased_file="$backup_dir/erased-users"
+  if ! ensure_erased_users_file "$erased_file"; then
+    die "เขียนไฟล์รายการลบข้อมูล $erased_file ไม่สำเร็จ หยุดก่อนลบข้อมูล ให้ตรวจสิทธิ์และพื้นที่ของ BACKUP_DIR แล้วลองใหม่"
+  fi
+  if ! sync_erased_users_from_db "$release_dir" "npatrol" "$erased_file"; then
+    die "ซิงก์รายการลบข้อมูลจากฐานข้อมูลปัจจุบันไม่สำเร็จ หยุดก่อนลบข้อมูล ให้ตรวจการเชื่อมต่อฐานข้อมูลและสิทธิ์/พื้นที่ของ BACKUP_DIR แล้วลองใหม่"
+  fi
+  local user_id="" rc=0
+  user_id="$(run_compose_stdin "$release_dir" exec -T api \
+    node dist/scripts/erase-user.js --org-code "$org_code" --employee-code "$employee_code")" || rc=$?
+  if [[ "$rc" -eq 3 ]]; then
+    die "ยกเลิกการลบข้อมูลแล้ว ระบบเดิมไม่ได้เปลี่ยน"
+  fi
+  if [[ "$rc" -eq 2 ]]; then
+    die "ไม่พบผู้ใช้หรือลบข้อมูลไม่ได้ (exit 2) ระบบได้ซิงก์ UUID ของผู้ใช้ที่ลบแล้วจากฐานข้อมูลลง $erased_file แล้ว หากรันซ้ำหลังผู้ใช้ถูกลบไปแล้ว ข้อมูลจะถูกป้องกันไม่ให้กลับมาหลัง restore"
+  fi
+  if [[ "$rc" -ne 0 ]]; then
+    die "ลบข้อมูลรายคนไม่สำเร็จ (exit $rc) ระบบเดิมไม่ได้เปลี่ยน"
+  fi
+  user_id="${user_id%$'\r'}"
+  if [[ ! "$user_id" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; then
+    die "ผลลัพธ์จาก erase-user ไม่ถูกต้อง หยุดก่อนบันทึกรายการลบข้อมูล"
+  fi
+  if ! append_erased_user_id "$erased_file" "$user_id"; then
+    die "ลบข้อมูลในฐานข้อมูลแล้วแต่บันทึกรายการลง $erased_file ไม่สำเร็จ ให้แก้สิทธิ์หรือพื้นที่ของ BACKUP_DIR แล้วรัน npatrol backup (ระบบจะซิงก์ UUID ผู้ใช้ที่ลบแล้วจากฐานข้อมูลให้เอง)"
+  fi
+  info "ลบข้อมูลรายคนสำเร็จ (user.id: $user_id)"
+}
+
+cmd_logs() {
+  require_root "$@"
+  require_installed
+  local release_dir
+  release_dir="$(current_release_dir)" || die "ไม่พบ current release"
+  if [[ $# -eq 0 ]]; then
+    run_compose "$release_dir" logs --tail=200
+  else
+    run_compose "$release_dir" logs "$@"
+  fi
+}
+
+cmd_status() {
+  require_root "$@"
+  require_installed
+  local release_dir version
+  release_dir="$(current_release_dir)" || die "ไม่พบ current release"
+  version="$(current_version || printf 'ไม่ทราบ')"
+  info "npatrol เวอร์ชัน $version ที่ ${release_dir}"
+  run_compose "$release_dir" ps
+}
+
+usage() {
+  cat <<'EOF'
+วิธีใช้: npatrol <คำสั่ง> [ตัวเลือก]
+
+คำสั่งสำหรับดูแลระบบ npatrol:
+  install [--answers <ไฟล์>] [--version <vX.Y.Z>] [--release <tar.gz>] [--sha256 <ไฟล์>]
+      ติดตั้งครั้งแรกหรือทำต่อจากการติดตั้งที่ค้าง (ต้องรันด้วย sudo)
+  backup
+      สำรองฐานข้อมูลไปที่ BACKUP_DIR ทันที
+  restore <ไฟล์สำรอง> [--force]
+      กู้คืนฐานข้อมูลจากไฟล์สำรอง (พิมพ์ RESTORE เพื่อยืนยัน)
+  update <เวอร์ชัน>
+      อัปเดตเป็นเวอร์ชันที่ระบุจาก release (ดาวน์โหลด ตรวจ SHA-256 สำรองก่อน)
+  rollback
+      ย้อนกลับไปเวอร์ชันก่อนหน้าโดยใช้ฐานข้อมูลปัจจุบัน (ไม่กู้ backup)
+  doctor
+      ตรวจระบบทีละข้อและบอกวิธีแก้
+  heartbeat
+      ตรวจ health ผ่าน HTTPS/Cloudflare แล้วส่ง ping
+  reset-admin-password [--org-code <รหัส>] [--username <ชื่อผู้ใช้>]
+      ตั้งรหัสผ่านผู้ดูแลใหม่ (อ่านรหัสผ่านใหม่จาก stdin)
+  erase-user [--org-code <รหัส>] [--employee-code <รหัส>]
+      ลบข้อมูลรายคนตาม PDPA (พิมพ์ ERASE เพื่อยืนยัน)
+  logs [บริการ...]
+      ดู log ของ service
+  status
+      ดูสถานะ service และเวอร์ชัน
+
+ทุกคำสั่งที่เปลี่ยนระบบใช้ lock ร่วมกันกับ timer ของ backup
+EOF
+}
+
+main() {
+  local cmd="${1:-}"
+  if [[ $# -gt 0 ]]; then
+    shift
+  fi
+  case "$cmd" in
+    install) cmd_install "$@" ;;
+    backup) cmd_backup "$@" ;;
+    heartbeat) cmd_heartbeat "$@" ;;
+    restore) cmd_restore "$@" ;;
+    update) cmd_update "$@" ;;
+    rollback) cmd_rollback "$@" ;;
+    doctor) cmd_doctor "$@" ;;
+    reset-admin-password) cmd_reset_admin_password "$@" ;;
+    erase-user) cmd_erase_user "$@" ;;
+    logs) cmd_logs "$@" ;;
+    status) cmd_status "$@" ;;
+    -h|--help|help)
+      usage
+      ;;
+    "")
+      usage >&2
+      exit 2
+      ;;
+    *)
+      die "ไม่รู้จักคำสั่ง: $cmd (ดูวิธีใช้ด้วย npatrol --help)"
+      ;;
+  esac
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  trap cleanup_workdir EXIT
+  main "$@"
+fi

@@ -1,0 +1,101 @@
+name: npatrol
+
+services:
+  postgres:
+    image: postgres:16
+    dns_search: ["."]
+    environment:
+      POSTGRES_DB: npatrol
+      POSTGRES_USER: npatrol
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U npatrol -d npatrol"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  api:
+    image: ghcr.io/nimdaex/npatrol-api:${NPATROL_VERSION:?NPATROL_VERSION is required}
+    dns_search: ["."]
+    environment:
+      DATABASE_URL: postgres://npatrol:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/npatrol
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
+      NPATROL_VERSION: ${NPATROL_VERSION:?NPATROL_VERSION is required}
+      PORT: "8787"
+      ACCESS_TTL_MIN: "60"
+      REFRESH_TTL_DAYS: "14"
+      REFRESH_REUSE_GRACE_SEC: ${REFRESH_REUSE_GRACE_SEC:-60}
+      ROUND_JOB_INTERVAL_MIN: ${ROUND_JOB_INTERVAL_MIN:-60}
+      LOGIN_RATE_LIMIT: ${LOGIN_RATE_LIMIT:-20}
+      LOGIN_RATE_WINDOW_MIN: ${LOGIN_RATE_WINDOW_MIN:-10}
+      TRUST_PROXY: "1"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:8787/api/v1/health').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  web:
+    image: ghcr.io/nimdaex/npatrol-web:${NPATROL_VERSION:?NPATROL_VERSION is required}
+    dns_search: ["."]
+    environment:
+      PATROL_HOST: ${PATROL_HOST:?PATROL_HOST is required}
+      ADMIN_HOST: ${ADMIN_HOST:?ADMIN_HOST is required}
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - "wget -q -O /dev/null --header=\"Host: $$PATROL_HOST\" http://127.0.0.1/index.html"
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  cloudflared:
+    image: cloudflare/cloudflared:2026.12.2
+    dns_search: ["."]
+    command: ["tunnel", "--no-autoupdate", "run"]
+    environment:
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN:?TUNNEL_TOKEN is required}
+    depends_on:
+      web:
+        condition: service_healthy
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+volumes:
+  postgres-data:
